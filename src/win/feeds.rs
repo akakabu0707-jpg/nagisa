@@ -4,12 +4,12 @@ use super::apps::{Desk, Finder, Info, Raw};
 use super::conf::Pin;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+use windows::core::w;
 use windows::Foundation::TimeSpan;
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::GetSystemTimes;
@@ -27,13 +27,34 @@ pub struct Playing {
 }
 pub enum News {
     Apps(Vec<Info>, Vec<Desk>),
-    Load(f32, f32),
-    Volume(Option<(f32, bool)>),
+    Load(f32, f32, Option<f32>),
+    Sound(super::sound::Heard),
+    /// 入っているアプリの一覧（id、名前）
+    Items(Vec<(String, String)>),
+    Icon(String, Option<Raw>),
     Media(Option<Playing>),
 }
 pub enum Ask {
     Look,
     Pins(Vec<Pin>),
+}
+/// 入っているアプリを調べ、頼まれたアイコンを取ってくる
+pub fn items_thread(ask: Receiver<String>, tell: impl Fn(News) + Send + 'static) {
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        tell(News::Items(super::apps::installed()));
+        while let Ok(id) = ask.recv() {
+            if id.is_empty() {
+                // スタートを開いたとき。新しく入れたアプリも出るように
+                tell(News::Items(super::apps::installed()));
+            } else {
+                let i = super::apps::icon_of(&id);
+                tell(News::Icon(id, i));
+            }
+        }
+    });
 }
 pub enum Do {
     Toggle,
@@ -69,58 +90,78 @@ pub fn windows_thread(ask: Receiver<Ask>, tell: impl Fn(News) + Send + 'static) 
     });
 }
 
-/// 音量と忙しさ。数字を受け取ったら、その分だけ音量を変える。
-pub fn load_thread(turn: Receiver<f32>, tell: impl Fn(News) + Send + 'static) {
+/// 忙しさ。CPU、GPU、メモリ
+pub fn load_thread(tell: impl Fn(News) + Send + 'static) {
     std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
         let mut old = (0, 0);
-        let mut next = Instant::now();
-        let mut was = None;
+        let mut gpu = Gpu::new();
         loop {
-            let end = || -> windows::core::Result<IAudioEndpointVolume> {
-                let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                e.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
-            };
-            let by = match turn.recv_timeout(Duration::from_millis(1000)) {
-                Ok(mut d) => {
-                    while let Ok(x) = turn.try_recv() {
-                        d += x;
-                    }
-                    d
+            let (mut i, mut k, mut u) = Default::default();
+            let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+            if GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).is_ok() && GlobalMemoryStatusEx(&mut m).is_ok() {
+                // カーネルの時間には、休んでいる時間も入っている
+                let (idle, all) = (n(i), n(k) + n(u));
+                let d = all.saturating_sub(old.1).max(1);
+                let c = 1.0 - (idle.saturating_sub(old.0) as f32 / d as f32).min(1.0);
+                if old.1 != 0 {
+                    tell(News::Load(c, m.dwMemoryLoad as f32 / 100.0, gpu.as_mut().and_then(Gpu::read)));
                 }
-                Err(RecvTimeoutError::Timeout) => 0.0,
-                Err(_) => return,
-            };
-            let v = end().and_then(|e| {
-                let mut v = e.GetMasterVolumeLevelScalar()?;
-                if by != 0.0 {
-                    v = ((v + by) * 100.0).round().clamp(0.0, 100.0) / 100.0;
-                    e.SetMasterVolumeLevelScalar(v, std::ptr::null())?;
-                }
-                Ok((v, e.GetMute()?.as_bool()))
-            }).ok();
-            if v != was {
-                was = v;
-                tell(News::Volume(v));
+                old = (idle, all);
             }
-            if Instant::now() >= next {
-                next = Instant::now() + Duration::from_millis(1900);
-                let (mut i, mut k, mut u) = Default::default();
-                let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-                if GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).is_ok() && GlobalMemoryStatusEx(&mut m).is_ok() {
-                    // カーネルの時間には、休んでいる時間も入っている
-                    let (idle, all) = (n(i), n(k) + n(u));
-                    let d = all.saturating_sub(old.1).max(1);
-                    let c = 1.0 - (idle.saturating_sub(old.0) as f32 / d as f32).min(1.0);
-                    if old.1 != 0 {
-                        tell(News::Load(c, m.dwMemoryLoad as f32 / 100.0));
-                    }
-                    old = (idle, all);
-                }
-            }
+            std::thread::sleep(Duration::from_millis(2000));
         }
     });
+}
+/// タスクマネージャーと同じ数え方：仕事の種類（3D、計算、動画など）ごとに足して、一番忙しいもの。
+struct Gpu {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+}
+impl Gpu {
+    fn new() -> Option<Gpu> {
+        unsafe {
+            let (mut query, mut counter) = Default::default();
+            if PdhOpenQueryW(None, 0, &mut query) != 0 {
+                return None;
+            }
+            if PdhAddEnglishCounterW(query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut counter) != 0 {
+                PdhCloseQuery(query);
+                return None;
+            }
+            PdhCollectQueryData(query);
+            Some(Gpu { query, counter })
+        }
+    }
+    fn read(&mut self) -> Option<f32> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let (mut size, mut n) = (0, 0);
+            PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut n, None);
+            if size == 0 || size > 16 << 20 {
+                return None;
+            }
+            // 並びをそろえるために u64 で場所を取る
+            let mut b = vec![0u64; size as usize / 8 + 1];
+            let items = b.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut n, Some(items)) != 0 {
+                return None;
+            }
+            let mut sum = std::collections::HashMap::<String, f64>::new();
+            for i in std::slice::from_raw_parts(items, n as usize) {
+                if i.FmtValue.CStatus > 1 {
+                    continue;
+                }
+                // 例: pid_1234_luid_0x0_0xABCD_phys_0_eng_3_engtype_3D。同じ仕事場（luidからengまで）で足す
+                let name = i.szName.to_string().unwrap_or_default();
+                let key = name.find("luid").map_or(name.as_str(), |k| &name[k..]).to_string();
+                *sum.entry(key).or_default() += i.FmtValue.Anonymous.doubleValue;
+            }
+            Some((sum.values().cloned().fold(0.0, f64::max) / 100.0).clamp(0.0, 1.0) as f32)
+        }
+    }
 }
 
 type Manager = GlobalSystemMediaTransportControlsSessionManager;

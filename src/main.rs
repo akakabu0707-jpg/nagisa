@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! なぎさ：必ず元に戻せる、Windows 11用のタスクバー。
+mod cal;
 mod paint;
 mod ui;
 #[cfg(windows)]
@@ -32,13 +33,14 @@ fn main() {
     let mut m = Model {
         apps: vec![app("エクスプローラー", Some(icon(255, 200, 80)), 1, false), app("Google Chrome", Some(icon(80, 160, 240)), 2, true), app("Blender", Some(icon(240, 130, 40)), 1, false), app("Discord", Some(icon(110, 110, 240)), 1, false), app("すいすい", None, 0, false), app("Visual Studio Code", Some(icon(40, 140, 210)), 0, false)],
         media: Some(Media { title: "夜明けのドライブ".into(), artist: "架空のバンド".into(), tint: cover.colour(), art: Some(cover), playing: true, at: 83.0, len: 214.0 }),
-        cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None,
+        cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 9, 26),
     };
     let mut n = 0;
+    let big = |m: &Model| matches!(m.card, Some(Card::Mixer | Card::Calendar | Card::Start));
     let mut shot = |m: &Model, mouse: Option<(f32, f32)>, wait: f32, s: f32| {
         let mut u = Ui::new();
         u.sync(&m.apps);
-        let mut p = tiny_skia::Pixmap::new((1500.0 * s) as u32, (TALL * s) as u32).unwrap();
+        let mut p = tiny_skia::Pixmap::new((1700.0 * s) as u32, ((if big(m) { TALLER } else { TALL }) * s) as u32).unwrap();
         for _ in 0..(wait * 60.0) as u32 {
             u.frame(m, mouse, 1.0 / 60.0, &mut p, &mut text, s);
             u.news = None;
@@ -51,17 +53,23 @@ fn main() {
         p.save_png(format!("/tmp/n{n}.png")).unwrap();
         n += 1;
     };
+    let voice = |n: &str, i, v, mute| Voice { key: n.into(), name: n.into(), icon: i, volume: v, mute };
+    m.sounds = vec![
+        Sound { id: "a".into(), name: "スピーカー (USB Audio)".into(), volume: 0.36, mute: false, main: true, voices: vec![voice("Vivaldi", Some(icon(240, 80, 80)), 1.0, false), voice("Blender", Some(icon(240, 130, 40)), 0.55, false), voice("システム音", None, 0.3, true)] },
+        Sound { id: "b".into(), name: "ヘッドホン (Bluetooth)".into(), volume: 0.62, mute: false, main: false, voices: vec![voice("Discord", Some(icon(110, 110, 240)), 0.8, false)] },
+    ];
+    let item = |n: &str, i| Item { id: n.into(), name: n.into(), icon: i };
+    m.pins = m.apps.iter().map(|a| item(&a.name, a.icon.clone())).collect();
+    m.items = (0..40).map(|k| item(["電卓", "メモ帳", "ペイント", "設定", "Blender 5.3", "とても長いアプリの名前です"][k % 6], if k % 6 == 3 { None } else { Some(icon((k * 37 % 200) as u8 + 40, (k * 71 % 200) as u8 + 40, 160)) })).collect();
     shot(&m, None, 6.0, 1.0);
-    shot(&m, Some((705.0, 276.0)), 1.0, 1.0);
-    m.card = Some(Card::Media);
-    shot(&m, None, 6.0, 1.0);
-    m.card = Some(Card::Confirm(12));
-    shot(&m, None, 6.0, 1.0);
-    m.replaced = false;
-    m.card = Some(Card::Notice("お試しモードで始めました".into(), "前回うまく終わらなかったので、念のためタスクバーを残しています".into()));
-    m.media.as_mut().unwrap().playing = false;
-    m.volume = Some((0.3, true));
-    shot(&m, None, 6.0, 1.0);
-    m.card = None;
-    shot(&m, None, 6.0, 2.0);
+    shot(&m, Some((760.0, 276.0)), 1.0, 1.0);
+    m.card = Some(Card::Mixer);
+    shot(&m, Some((1190.0, 380.0)), 2.0, 1.0);
+    m.card = Some(Card::Calendar);
+    shot(&m, None, 2.0, 1.0);
+    m.card = Some(Card::Start);
+    shot(&m, None, 2.0, 1.0);
+    m.query = "blen".into();
+    m.found = vec![4, 10];
+    shot(&m, None, 2.0, 1.0);
 }

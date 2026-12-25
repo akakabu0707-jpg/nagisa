@@ -124,11 +124,20 @@ fn process(pid: u32) -> (String, Option<String>) {
         (path, pack.filter(|s| !s.is_empty()))
     }
 }
+/// 入っているのが文字なら取り出す
+pub fn words(v: &windows::Win32::System::Com::StructuredStorage::PROPVARIANT) -> Option<String> {
+    unsafe {
+        let i = &v.Anonymous.Anonymous;
+        if i.vt != windows::Win32::System::Variant::VT_LPWSTR || i.Anonymous.pwszVal.is_null() {
+            return None;
+        }
+        i.Anonymous.pwszVal.to_string().ok().filter(|s| !s.is_empty())
+    }
+}
 fn window_app(h: HWND) -> Option<String> {
     unsafe {
         let s: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
-        let v = s.GetValue(&PKEY_AppUserModel_ID).ok()?.to_string();
-        (!v.is_empty()).then_some(v)
+        words(&s.GetValue(&PKEY_AppUserModel_ID).ok()?)
     }
 }
 /// 表示に使う名前。exeの説明から取る
@@ -422,6 +431,80 @@ pub fn shortcut() {
             }
         }
     }
+}
+
+/// スタートメニューに出るアプリ全部。id は「shell:AppsFolder\\」のあとに続く名前か、.lnk の場所
+pub fn installed() -> Vec<(String, String)> {
+    let mut v = vec![];
+    unsafe {
+        if let Some(e) = item("shell:AppsFolder").and_then(|f| f.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems).ok()) {
+            let mut one = [None];
+            let mut n = 0;
+            while e.Next(&mut one, Some(&mut n)).is_ok() && n == 1 {
+                let Some(i) = one[0].take() else { break };
+                let id = i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok().and_then(|p| {
+                    let s = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as _));
+                    s
+                });
+                if let (Some(id), Some(name)) = (id, item_name(&i)) {
+                    v.push((format!("shell:AppsFolder\\{id}"), name));
+                }
+                if v.len() > 3000 {
+                    break;
+                }
+            }
+        }
+    }
+    if v.is_empty() {
+        // 一覧がもらえないときは、スタートメニューのフォルダーを自分で見る
+        for d in ["APPDATA", "ProgramData"] {
+            let Some(d) = std::env::var_os(d) else { continue };
+            let mut todo = vec![std::path::PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs")];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        todo.push(p);
+                    } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                        v.push((p.to_string_lossy().into(), p.file_stem().unwrap_or_default().to_string_lossy().into()));
+                    }
+                }
+            }
+        }
+    }
+    v.sort_by_cached_key(|(_, n)| norm(n));
+    v.dedup();
+    v
+}
+pub fn icon_of(id: &str) -> Option<Raw> {
+    item(id).as_ref().and_then(picture).or_else(|| old_icon(id))
+}
+/// 探すときの形。大文字小文字、全角半角、ひらがなカタカナの違いをなくす
+pub fn norm(s: &str) -> String {
+    s.chars().flat_map(|c| {
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
+            c => c,
+        };
+        c.to_lowercase()
+    }).collect()
+}
+/// exeの名前とアイコン。音量の一覧で使う
+pub fn about(pid: u32) -> Option<(String, String, Option<Raw>)> {
+    let (path, _) = process(pid);
+    if path.is_empty() {
+        return None;
+    }
+    let name = described(&path).unwrap_or_else(|| std::path::Path::new(&path).file_stem().unwrap_or_default().to_string_lossy().into());
+    let icon = item(&path).as_ref().and_then(picture).or_else(|| old_icon(&path));
+    Some((path.to_lowercase(), name, icon))
+}
+/// 名前だけ速く知りたいとき
+pub fn path_of(pid: u32) -> String {
+    process(pid).0.to_lowercase()
 }
 
 /// 窓を前に出す。もう前にあれば、しまう。

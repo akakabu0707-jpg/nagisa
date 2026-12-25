@@ -174,13 +174,14 @@ dependencies = [
 
 [[package]]
 name = "nagisa"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab_glyph",
  "image",
  "memmap2",
  "tiny-skia",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

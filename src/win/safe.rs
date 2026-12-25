@@ -170,12 +170,20 @@ pub fn guard(main: u32) {
         };
         s.guard.store(std::process::id(), SeqCst);
         // 画面が真っ暗でも手探りで押せる、最後の手段
-        let key = RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_HOME.0 as u32).is_ok();
+        let register = || RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_HOME.0 as u32).is_ok();
+        let mut key = register();
         conf::log(&format!("見張り開始（非常用キー: {key}）"));
         let mut pulse = Pulse::new();
         let mut why = "";
         while why.is_empty() {
             s.guard_beat.fetch_add(1, SeqCst);
+            if !key {
+                // 前の見張り役や、ほかのアプリが使っている。空いたらすぐ取る
+                key = register();
+                if key {
+                    conf::log("非常用キーを使えるようになりました");
+                }
+            }
             let r = MsgWaitForMultipleObjects(Some(&[h]), false, 1000, QS_ALLINPUT);
             if r == WAIT_OBJECT_0 {
                 why = if s.clean.load(SeqCst) == main { "終了" } else { "クラッシュ" };
@@ -191,6 +199,8 @@ pub fn guard(main: u32) {
                 why = "フリーズ";
             }
         }
+        // 次の見張り役がすぐ使えるように、非常用キーを返す
+        let _ = UnregisterHotKey(None, 1);
         // 先に「もう隠すな」と書いてから戻す
         if s.main.load(SeqCst) == main || s.main.load(SeqCst) == 0 {
             s.may_hide.store(0, SeqCst);

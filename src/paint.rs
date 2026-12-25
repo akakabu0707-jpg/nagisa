@@ -54,10 +54,12 @@ pub struct Type {
     heavy: Vec<usize>,
     normal: Vec<usize>,
     cache: HashMap<Key, Mask>,
+    /// 大きなカードの下地。毎回塗ると重いので、描いたものを取っておく
+    plates: Vec<((u32, u32, [u8; 3], u32), Pixmap)>,
 }
 impl Type {
     pub fn new(sets: [&[&str]; 2]) -> Type {
-        let mut t = Type { fonts: vec![], heavy: vec![], normal: vec![], cache: HashMap::new() };
+        let mut t = Type { fonts: vec![], heavy: vec![], normal: vec![], cache: HashMap::new(), plates: vec![] };
         for (i, set) in sets.iter().enumerate() {
             for path in *set {
                 let (file, index) = path.split_once('#').unwrap_or((path, "0"));
@@ -195,6 +197,35 @@ impl Canvas<'_> {
         if let Some(p) = round_path(r.grow(-w / 2.0), c - w / 2.0) {
             self.map.stroke_path(&p, &self.paint(i), &Stroke { width: w, ..Default::default() }, self.t(), None);
         }
+    }
+    /// 影と縁の付いた、大きなカードの下地
+    pub fn plate(&mut self, r: Box4, round: f32, ink: Ink) {
+        let s = self.s;
+        let pad = 14.0;
+        let key = ((r.w * s).round() as u32, (r.h * s).round() as u32, [ink.0, ink.1, ink.2], s.to_bits());
+        let at = match self.text.plates.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                let Some(mut m) = Pixmap::new(key.0 + (pad * 2.0 * s) as u32, key.1 + (pad * 2.0 * s) as u32) else { return };
+                {
+                    let mut c = Canvas { map: &mut m, text: self.text, s, alpha: 1.0 };
+                    let q = b(pad, pad, r.w, r.h);
+                    for (d, a) in [(10.0, 0.025), (6.0, 0.04), (3.0, 0.07), (1.0, 0.1)] {
+                        c.fill(b(q.x, q.y + 3.0, q.w, q.h).grow(d), round + d, Ink(0, 0, 0, a));
+                    }
+                    c.fill(q, round, ink);
+                    c.edge(q, round, 1.0, Ink(255, 255, 255, 0.12));
+                }
+                if self.text.plates.len() >= 6 {
+                    self.text.plates.remove(0);
+                }
+                self.text.plates.push((key, m));
+                self.text.plates.len() - 1
+            }
+        };
+        let p = PixmapPaint { opacity: self.alpha.clamp(0.0, 1.0), ..Default::default() };
+        let (x, y) = (((r.x - pad) * s).round() as i32, ((r.y - pad) * s).round() as i32);
+        self.map.draw_pixmap(x, y, self.text.plates[at].1.as_ref(), &p, Transform::identity(), None);
     }
     pub fn line(&mut self, pts: &[(f32, f32)], w: f32, i: Ink) {
         let mut p = PathBuilder::new();

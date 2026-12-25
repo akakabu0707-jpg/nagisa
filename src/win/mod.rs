@@ -3,11 +3,14 @@ mod apps;
 mod conf;
 mod feeds;
 mod safe;
+mod sound;
+mod winkey;
 
 use crate::paint::{Art, Ink, Type};
 use crate::ui::{self, Card, Hit, Model, Spring, Ui};
 use conf::{Conf, Pin};
 use feeds::{Ask, Do, News};
+use sound::Turn;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -30,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("NagisaBar");
 const PANE: PCWSTR = w!("NagisaPane");
 const BAND: PCWSTR = w!("NagisaBand");
+const HOST: PCWSTR = w!("NagisaHost");
 const SECONDS: u32 = 15;
 
 pub fn say(s: &str) {
@@ -54,6 +58,12 @@ enum Ev {
     Shell,
     Flash(isize),
     Quit,
+    /// 開いているカードから、ほかの窓へ移った
+    Away,
+    /// 検索の文字が変わった
+    Typed,
+    Key(u16),
+    WinKey,
 }
 thread_local! {
     static EVENTS: RefCell<Vec<Ev>> = const { RefCell::new(vec![]) };
@@ -61,6 +71,29 @@ thread_local! {
 }
 fn push(e: Ev) {
     EVENTS.with_borrow_mut(|v| v.push(e));
+}
+
+/// 文字を打つための窓。中に、Windowsの本物の入力欄が1つ入っている。
+/// 本物を使うので、日本語入力もいつもどおり動く。
+unsafe extern "system" fn host(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_ACTIVATE if w.0 & 0xffff == 0 => push(Ev::Away),
+            WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => push(Ev::Typed),
+            WM_CTLCOLOREDIT => {
+                let f = ui::FIELD;
+                let c = COLORREF(f.0 as u32 | (f.1 as u32) << 8 | (f.2 as u32) << 16);
+                let dc = HDC(w.0 as _);
+                SetTextColor(dc, COLORREF(0xf6f5f0));
+                SetBkColor(dc, c);
+                SetDCBrushColor(dc, c);
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
+            WM_CLOSE => push(Ev::Away),
+            _ => return DefWindowProcW(h, m, w, l),
+        }
+        LRESULT(0)
+    }
 }
 
 /// 帯の窓。色は窓自身が覚えていて、塗るだけ。
@@ -112,6 +145,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => push(Ev::Screen),
             WM_CLOSE => push(Ev::Quit),
+            WM_HOTKEY => push(Ev::WinKey),
             WM_QUERYENDSESSION => return LRESULT(1),
             WM_ENDSESSION => {
                 if w.0 != 0 {
@@ -209,6 +243,21 @@ struct Bar {
     panes: Vec<Pane>,
     lively: bool,
     text: Type,
+    /// 文字を打つ窓と、その中の入力欄
+    host: HWND,
+    edit: HWND,
+    font: HFONT,
+    host_at: (i32, i32, i32, i32),
+    /// カードを開く前に使っていた窓
+    before: isize,
+    /// つまみをつかんでいる。(画面、つまみ、溝)
+    drag: Option<(usize, Hit, crate::paint::Box4)>,
+    /// 自分で音量を動かした直後は、届いた古い値で戻さない
+    held: Instant,
+    /// 探すときの形にした名前
+    keys: Vec<String>,
+    asked: std::collections::HashSet<String>,
+    voices: HashMap<String, Rc<Art>>,
     model: Model,
     infos: Vec<apps::Info>,
     desks: Vec<apps::Desk>,
@@ -220,7 +269,8 @@ struct Bar {
     conf: Conf,
     ask: Sender<Ask>,
     todo: Sender<Do>,
-    turn: Sender<f32>,
+    turn: Sender<Turn>,
+    want: Sender<String>,
     news: Receiver<News>,
     /// 見張り役の返事を待っている
     arming: Option<(Instant, u64)>,
@@ -270,7 +320,7 @@ pub fn monitors() -> Vec<Mon> {
     v.into_iter().map(|(_, m)| m).collect()
 }
 fn canvas(m: &Mon) -> (i32, i32) {
-    ((m.mon.right - m.mon.left).clamp(320, (1700.0 * m.scale) as i32), (ui::TALL * m.scale).round() as i32)
+    ((m.mon.right - m.mon.left).clamp(320, (1900.0 * m.scale) as i32), (ui::TALL * m.scale).round() as i32)
 }
 fn rect_of(h: HWND) -> RECT {
     let mut r = RECT::default();
@@ -377,6 +427,21 @@ impl Pane {
         }
         busy
     }
+    /// 大きいカードを出している間だけ、窓を高くする
+    fn stretch(&mut self) {
+        let s = self.m.scale;
+        let tall = if big(&self.card) || self.ui.carded() && self.screen.size.1 > (ui::TALL * s).round() as i32 { ui::TALLER } else { ui::TALL };
+        let (w, h) = (self.screen.size.0, ((tall * s).round() as i32).min(self.m.mon.bottom - self.m.mon.top));
+        if h != self.screen.size.1 {
+            if let (Some(sc), Some(m)) = (Screen::new(w, h), tiny_skia::Pixmap::new(w as u32, h as u32)) {
+                if let Some(p) = &mut self.mouse {
+                    p.1 += (h - self.screen.size.1) as f32 / s;
+                }
+                self.screen = sc;
+                self.map = m;
+            }
+        }
+    }
     fn at(&self) -> Option<Hit> {
         self.mouse.and_then(|p| self.ui.hit(p).cloned())
     }
@@ -389,13 +454,29 @@ impl Drop for Pane {
         }
     }
 }
+/// いま使っている窓。なぎさ自身の窓なら、その前に使っていたもの
 fn front() -> HWND {
-    unsafe { GetForegroundWindow() }
+    thread_local!(static LAST: Cell<isize> = const { Cell::new(0) });
+    unsafe {
+        let f = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(f, Some(&mut pid));
+        if pid != std::process::id() {
+            LAST.set(f.0 as isize);
+        }
+        HWND(LAST.get() as _)
+    }
+}
+fn big(c: &Option<Card>) -> bool {
+    matches!(c, Some(Card::Mixer | Card::Calendar | Card::Start))
+}
+fn encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 impl Bar {
     fn send_keys(keys: &[VIRTUAL_KEY]) {
-        let k = |v: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, ..Default::default() } } };
+        let k = |v: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() }, dwExtraInfo: winkey::OURS, ..Default::default() } } };
         let v: Vec<_> = keys.iter().map(|v| k(*v, false)).chain(keys.iter().rev().map(|v| k(*v, true))).collect();
         unsafe { SendInput(&v, size_of::<INPUT>() as i32) };
     }
@@ -417,6 +498,183 @@ impl Bar {
                 p.card = c.clone();
                 p.dirty = true;
             }
+        }
+    }
+
+    // ---- 大きいカード ----
+    fn show_card(&mut self, n: usize, c: Card) {
+        if self.confirm.is_some() {
+            return;
+        }
+        if self.panes[n].card == Some(c.clone()) {
+            return self.close_card(true);
+        }
+        self.close_card(false);
+        self.before = front().0 as isize;
+        match c {
+            Card::Mixer => {
+                let _ = self.turn.send(Turn::Open(true));
+            }
+            Card::Start => {
+                self.model.query.clear();
+                self.model.found.clear();
+                self.model.pick = 0;
+                self.model.pins = self.pins();
+                // 前から開きっぱなしの間に入れたアプリも出るように
+                let _ = self.want.send(String::new());
+                self.font(self.panes[n].m.scale);
+            }
+            _ => {}
+        }
+        self.panes[n].card = Some(c);
+        self.panes[n].dirty = true;
+        unsafe {
+            let _ = SetWindowTextW(self.edit, w!(""));
+            // 音量やこよみでは、よそを押したことに気づくためだけに使う（見えない）
+            let m = self.panes[n].m.mon;
+            let _ = SetLayeredWindowAttributes(self.host, COLORREF(0), 1, LWA_ALPHA);
+            let _ = SetWindowPos(self.host, Some(HWND_TOPMOST), m.left, m.bottom - 1, 1, 1, SWP_SHOWWINDOW);
+            self.host_at = Default::default();
+            let _ = SetForegroundWindow(self.host);
+            let _ = SetFocus(Some(self.edit));
+        }
+        EVENTS.with_borrow_mut(|v| v.retain(|e| !matches!(e, Ev::Away)));
+    }
+    /// back: 前に使っていた窓へ戻すか
+    fn close_card(&mut self, back: bool) {
+        self.drag = None;
+        if !self.panes.iter().any(|p| big(&p.card)) {
+            return;
+        }
+        for p in &mut self.panes {
+            if big(&p.card) {
+                p.card = None;
+                p.dirty = true;
+            }
+        }
+        let _ = self.turn.send(Turn::Open(false));
+        unsafe {
+            let ours = GetForegroundWindow() == self.host;
+            if back && ours && self.before != 0 {
+                let _ = SetForegroundWindow(HWND(self.before as _));
+            }
+            let _ = ShowWindow(self.host, SW_HIDE);
+        }
+    }
+    fn font(&mut self, s: f32) {
+        unsafe {
+            let f = CreateFontW(-(16.0 * s).round() as i32, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, Default::default(), Default::default(), CLEARTYPE_QUALITY, 0, w!("Yu Gothic UI"));
+            SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+            let _ = DeleteObject(std::mem::replace(&mut self.font, f).into());
+        }
+    }
+    /// 本物の入力欄を、絵の検索欄の上にぴったり重ねる
+    fn put_host(&mut self) {
+        let Some(p) = self.panes.iter().find(|p| p.card == Some(Card::Start)) else { return };
+        let Some(f) = p.ui.field else { return };
+        let (s, (w, h), m) = (p.m.scale, p.screen.size, p.m.mon);
+        let x0 = m.left + (m.right - m.left - w) / 2;
+        let y0 = p.foot.x.round() as i32 - h;
+        let at = (x0 + (f.x * s) as i32, y0 + (f.y * s) as i32, (f.w * s) as i32, (f.h * s) as i32);
+        if at != self.host_at {
+            self.host_at = at;
+            unsafe {
+                let _ = SetWindowPos(self.host, Some(HWND_TOPMOST), at.0, at.1, at.2, at.3, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                let _ = SetWindowPos(self.edit, None, 0, 0, at.2, at.3, SWP_NOACTIVATE | SWP_NOZORDER);
+                let _ = SetLayeredWindowAttributes(self.host, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+    }
+    fn pins(&self) -> Vec<ui::Item> {
+        let p = self.conf.pins.clone().unwrap_or_default();
+        self.infos.iter().filter(|i| p.iter().any(|p| p.id == i.id)).map(|i| ui::Item { id: format!("pin:{}", i.id), name: i.name.clone(), icon: self.icons.get(&i.id).cloned() }).collect()
+    }
+    fn typed(&mut self) {
+        let mut b = [0u16; 256];
+        let n = unsafe { GetWindowTextW(self.edit, &mut b) } as usize;
+        self.model.query = String::from_utf16_lossy(&b[..n]);
+        let q = apps::norm(&self.model.query);
+        let words: Vec<&str> = q.split_whitespace().collect();
+        let mut v: Vec<(usize, usize)> = self.keys.iter().enumerate().filter(|(_, k)| words.iter().all(|w| k.contains(w))).map(|(i, k)| {
+            let w = words.first().copied().unwrap_or("");
+            // 名前の頭、単語の頭、途中の順
+            let rank = if k.starts_with(w) { 0 } else if k.split([' ', '-', '_']).any(|p| p.starts_with(w)) { 1 } else { 2 };
+            (rank, i)
+        }).collect();
+        v.sort_by_key(|(r, i)| (*r, self.keys[*i].len(), *i));
+        self.model.found = if words.is_empty() { vec![] } else { v.into_iter().take(30).map(|(_, i)| i).collect() };
+        self.model.pick = 0;
+        self.panes.iter_mut().for_each(|p| p.ui.roll = Spring::default());
+        self.all_dirty();
+    }
+    fn key(&mut self, k: u16) {
+        let Some(n) = self.panes.iter().position(|p| big(&p.card)) else { return };
+        let start = self.panes[n].card == Some(Card::Start);
+        let rows = self.model.found.len() + 2;
+        let go = !self.model.query.trim().is_empty();
+        match VIRTUAL_KEY(k) {
+            VK_ESCAPE => self.close_card(true),
+            VK_DOWN if start && go => self.model.pick = (self.model.pick + 1) % rows,
+            VK_UP if start && go => self.model.pick = (self.model.pick + rows - 1) % rows,
+            VK_RETURN if start && go => {
+                let h = match self.model.pick {
+                    p if p < rows - 2 => Hit::Item(self.model.items[self.model.found[p]].id.clone()),
+                    p if p == rows - 2 => Hit::Web,
+                    _ => Hit::Files,
+                };
+                return self.click(n, h);
+            }
+            VK_LEFT if self.panes[n].card == Some(Card::Calendar) => self.panes[n].ui.month -= 1,
+            VK_RIGHT if self.panes[n].card == Some(Card::Calendar) => self.panes[n].ui.month += 1,
+            _ => return,
+        }
+        let p = self.model.pick;
+        if start && go {
+            self.panes[n].ui.show_row(p);
+        }
+        self.all_dirty();
+    }
+    /// つまみを動かした。見た目はすぐ変えて、Windowsにはあとから伝える
+    fn slide(&mut self, x: f32) {
+        let Some((_, Hit::Slide(id, voice), t)) = self.drag.clone() else { return };
+        let v = (((x - t.x) / t.w).clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        self.volume(&id, &voice, v);
+    }
+    fn volume(&mut self, id: &str, voice: &Option<String>, v: f32) {
+        self.held = Instant::now();
+        if let Some(s) = self.model.sounds.iter_mut().find(|s| s.id == id) {
+            match voice {
+                None => {
+                    s.volume = v;
+                    if s.main {
+                        self.model.volume = Some((v, s.mute));
+                    }
+                }
+                Some(k) => s.voices.iter_mut().filter(|x| x.key == *k).for_each(|x| x.volume = v),
+            }
+        }
+        let _ = self.turn.send(Turn::Set(id.into(), voice.clone(), v));
+        self.all_dirty();
+    }
+    fn power(&mut self, n: usize) {
+        let v: Vec<_> = ["ロック", "スリープ", "", "サインアウト", "再起動", "シャットダウン"].iter().map(|s| (s.to_string(), false, true)).collect();
+        let sure = |s: &str| unsafe { MessageBoxW(None, &HSTRING::from(format!("{s}しますか？\n保存していない作業があれば、先に保存してください。")), w!("なぎさ"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) == IDYES };
+        let run = |a: &[&str]| {
+            // 強制終了は付けない。保存していないアプリがあれば、Windowsが止めてくれる
+            let win = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
+            let _ = std::process::Command::new(format!("{win}\\System32\\shutdown.exe")).args(a).spawn();
+        };
+        match self.menu(n, &v) {
+            Some(0) => unsafe {
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+            },
+            Some(1) => {
+                std::thread::spawn(|| unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) });
+            }
+            Some(3) if sure("サインアウト") => run(&["/l"]),
+            Some(4) if sure("再起動") => run(&["/r", "/t", "0"]),
+            Some(5) if sure("シャットダウン") => run(&["/s", "/t", "0"]),
+            _ => {}
         }
     }
 
@@ -444,6 +702,7 @@ impl Bar {
             conf::log("タスクバーを隠しました");
             self.guard = safe::Pulse::new();
             self.hides = 0;
+            self.close_card(false);
             self.model.replaced = true;
             self.cards(None);
             if self.conf.confirmed != Conf::stamp() {
@@ -458,6 +717,7 @@ impl Bar {
     }
     /// お試しに戻る。
     fn back(&mut self, a: &str, b: &str) {
+        self.close_card(false);
         if let Some(s) = safe::shared() {
             s.may_hide.store(0, SeqCst);
         }
@@ -540,6 +800,7 @@ impl Bar {
         }
         if now.len() != self.panes.len() || now.iter().zip(&self.panes).any(|(a, b)| key(a) != key(&b.m)) {
             conf::log(&format!("画面の構成: {}", now.iter().map(|m| format!("{}x{} 倍率{} 空き{}", m.mon.right - m.mon.left, m.mon.bottom - m.mon.top, m.scale, m.mon.bottom - m.work.bottom)).collect::<Vec<_>>().join(" / ")));
+            self.close_card(false);
             let cards: Vec<_> = self.panes.iter().map(|p| p.card.clone()).collect();
             self.panes.clear();
             for (i, m) in now.iter().enumerate() {
@@ -585,6 +846,9 @@ impl Bar {
         }
     }
     fn raise(&self) {
+        if self.panes.iter().any(|p| big(&p.card)) {
+            return;
+        }
         for p in self.panes.iter().filter(|p| !p.full) {
             unsafe {
                 let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
@@ -595,6 +859,7 @@ impl Bar {
     }
     fn draw(&mut self, dt: f32) {
         for p in self.panes.iter_mut().filter(|p| (p.dirty || p.busy) && !p.full) {
+            p.stretch();
             let dt2 = if self.lively { dt } else { 10.0 };
             let tucked = p.hidden();
             let mut moving = p.foot.step(dt2, 16.0, 0.3);
@@ -612,7 +877,13 @@ impl Bar {
                     let _ = ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
                 }
             }
+            for id in std::mem::take(&mut p.ui.need) {
+                if self.asked.insert(id.clone()) {
+                    let _ = self.want.send(id);
+                }
+            }
         }
+        self.put_host();
     }
 
     // ---- 中身 ----
@@ -662,6 +933,8 @@ impl Bar {
     fn clock(&mut self) {
         let t = unsafe { GetLocalTime() };
         let time = format!("{}:{:02}", t.wHour, t.wMinute);
+        let today = (t.wYear as i32, t.wMonth as i32, t.wDay as i32);
+        self.model.today = today;
         let date = format!("{}/{}（{}）", t.wMonth, t.wDay, ["日", "月", "火", "水", "木", "金", "土"][t.wDayOfWeek as usize % 7]);
         if (&time, &date) != (&self.model.time, &self.model.date) {
             (self.model.time, self.model.date) = (time, date);
@@ -685,16 +958,47 @@ impl Bar {
                         self.full();
                     }
                 }
-                News::Load(c, m) => {
+                News::Load(c, m, g) => {
                     let r = |x: f32| (x * 100.0).round() as i32;
-                    if (r(c), r(m)) != (r(self.model.cpu), r(self.model.mem)) {
+                    if (r(c), r(m), g.map(r)) != (r(self.model.cpu), r(self.model.mem), self.model.gpu.map(r)) {
                         self.all_dirty();
                     }
-                    (self.model.cpu, self.model.mem) = (c, m);
+                    (self.model.cpu, self.model.mem, self.model.gpu) = (c, m, g);
                 }
-                News::Volume(v) => {
-                    self.model.volume = v;
+                News::Sound(h) => {
+                    for (k, i) in h.icons {
+                        if let Some(a) = i.art() {
+                            self.voices.insert(k, Rc::new(a));
+                        }
+                    }
+                    if self.drag.is_some() || self.held.elapsed() < Duration::from_millis(600) {
+                        continue;
+                    }
+                    self.model.volume = h.main;
+                    if let Some(o) = h.outs {
+                        self.model.sounds = o.into_iter().map(|o| ui::Sound {
+                            id: o.id, name: o.name, volume: o.volume, mute: o.mute, main: o.main,
+                            voices: o.voices.into_iter().map(|v| ui::Voice { icon: self.voices.get(&v.key).cloned(), key: v.key, name: v.name, volume: v.volume, mute: v.mute }).collect(),
+                        }).collect();
+                    }
                     self.all_dirty();
+                }
+                News::Items(v) => {
+                    let old: HashMap<String, Rc<Art>> = self.model.items.drain(..).filter_map(|i| Some((i.id, i.icon?))).collect();
+                    self.keys = v.iter().map(|(_, n)| apps::norm(n)).collect();
+                    self.model.items = v.into_iter().map(|(id, name)| ui::Item { icon: old.get(&id).cloned(), id, name }).collect();
+                    if self.model.query.trim().is_empty() {
+                        self.model.found.clear();
+                    } else {
+                        self.typed();
+                    }
+                    self.all_dirty();
+                }
+                News::Icon(id, i) => {
+                    if let (Some(a), Some(x)) = (i.and_then(|r| r.art()), self.model.items.iter_mut().find(|x| x.id == id)) {
+                        x.icon = Some(Rc::new(a));
+                        self.all_dirty();
+                    }
                 }
                 News::Media(p) => {
                     if let Some(p) = &p {
@@ -723,11 +1027,73 @@ impl Bar {
     }
     fn click(&mut self, n: usize, h: Hit) {
         match h {
-            Hit::Start => Self::send_keys(&[VK_LWIN]),
-            Hit::Volume => Self::send_keys(&[VK_LWIN, VK_A]),
-            Hit::Clock => Self::send_keys(&[VK_LWIN, VK_N]),
+            Hit::Start | Hit::Search => self.show_card(n, Card::Start),
+            Hit::Volume => self.show_card(n, Card::Mixer),
+            Hit::Clock => self.show_card(n, Card::Calendar),
+            Hit::Native => {
+                self.close_card(true);
+                Self::send_keys(&[VK_LWIN]);
+            }
+            Hit::Notices => {
+                self.close_card(true);
+                Self::send_keys(&[VK_LWIN, VK_N]);
+            }
+            Hit::Settings => {
+                self.close_card(false);
+                apps::open("ms-settings:");
+            }
+            Hit::SoundSettings => {
+                self.close_card(false);
+                apps::open("ms-settings:sound");
+            }
+            Hit::Item(id) => {
+                self.close_card(false);
+                match id.strip_prefix("pin:").and_then(|i| self.info(i)) {
+                    Some(i) if i.windows.is_empty() => self.launch(&i),
+                    Some(i) => apps::toggle(i.windows[0].hwnd, false),
+                    None => apps::open(&id),
+                }
+            }
+            Hit::Web => {
+                let q = encode(self.model.query.trim());
+                self.close_card(false);
+                apps::open(&format!("https://www.google.com/search?q={q}"));
+            }
+            Hit::Files => {
+                let q = encode(self.model.query.trim());
+                self.close_card(false);
+                apps::open(&format!("search-ms:query={q}"));
+            }
+            Hit::Power => {
+                self.close_card(false);
+                self.power(n);
+            }
+            Hit::Use(id) => {
+                self.held = Instant::now();
+                self.model.sounds.iter_mut().for_each(|s| s.main = s.id == id);
+                let _ = self.turn.send(Turn::Use(id));
+            }
+            Hit::Mute(id, v) => {
+                self.held = Instant::now();
+                if let Some(s) = self.model.sounds.iter_mut().find(|s| s.id == id) {
+                    match &v {
+                        None => {
+                            s.mute = !s.mute;
+                            if s.main {
+                                self.model.volume = Some((s.volume, s.mute));
+                            }
+                        }
+                        Some(k) => s.voices.iter_mut().filter(|x| x.key == *k).for_each(|x| x.mute = !x.mute),
+                    }
+                }
+                let _ = self.turn.send(Turn::Mute(id, v));
+            }
+            Hit::Slide(..) => {}
+            Hit::Month(0) => self.panes[n].ui.month = 0,
+            Hit::Month(d) => self.panes[n].ui.month += d,
             Hit::Stats => apps::open("taskmgr.exe"),
             Hit::App(id) => {
+                self.close_card(false);
                 if let Some(i) = self.info(&id) {
                     match &i.windows[..] {
                         [] => self.launch(&i),
@@ -742,6 +1108,7 @@ impl Bar {
                 }
             }
             Hit::Media => {
+                self.close_card(false);
                 let p = &mut self.panes[n];
                 p.card = if p.card == Some(Card::Media) { None } else { Some(Card::Media) };
                 p.away = Instant::now();
@@ -836,6 +1203,7 @@ impl Bar {
         let v = [
             (if r { "お試しに戻す（元のタスクバーを出す）" } else { "タスクバーを置き換える" }.into(), false, true),
             ("PCを起動したら自動で始める".into(), auto, sure || auto),
+            ("Windowsキーでも、なぎさのスタートを開く".into(), self.conf.winkey, true),
             line(),
             ("タスクマネージャー".into(), false, true),
             ("Windowsの設定".into(), false, true),
@@ -851,34 +1219,43 @@ impl Bar {
             Some(0) if r => self.back("", ""),
             Some(0) => self.replace(),
             Some(1) => set_autostart(!auto),
-            Some(3) => apps::open("taskmgr.exe"),
-            Some(4) => apps::open("ms-settings:"),
-            Some(6) => {
+            Some(2) => {
+                self.conf.winkey = !self.conf.winkey;
+                self.conf.save();
+                conf::log(&format!("Windowsキーで開く: {}", self.conf.winkey));
+            }
+            Some(4) => apps::open("taskmgr.exe"),
+            Some(5) => apps::open("ms-settings:"),
+            Some(7) => {
                 conf::log("安全テスト：クラッシュ");
                 unsafe {
                     let _ = TerminateProcess(GetCurrentProcess(), 0xdead);
                 }
             }
-            Some(7) => {
+            Some(8) => {
                 conf::log("安全テスト：フリーズ");
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
-            Some(8) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
-            Some(9) => {
+            Some(9) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
+            Some(10) => {
                 if let Some(u) = updater() {
                     conf::log("アップデートを始めます");
                     apps::open(&u.to_string_lossy());
                 }
             }
-            Some(11) => self.quit = true,
+            Some(12) => self.quit = true,
             _ => {}
         }
     }
     fn handle(&mut self, e: Ev) {
         match e {
             Ev::Move(h, x, y) => {
+                if let Some((n, ..)) = &self.drag {
+                    let s = self.panes.get(*n).map_or(1.0, |p| p.m.scale);
+                    self.slide(x / s);
+                }
                 if let Some(n) = self.pane(h) {
                     let p = &mut self.panes[n];
                     p.mouse = Some((x / p.m.scale, y / p.m.scale));
@@ -895,10 +1272,24 @@ impl Bar {
             }
             Ev::Down(h) => {
                 if let Some(n) = self.pane(h) {
-                    self.panes[n].down = self.panes[n].at();
+                    let p = &mut self.panes[n];
+                    p.down = p.at();
+                    if let (Some(h @ Hit::Slide(..)), Some(m)) = (p.down.clone(), p.mouse) {
+                        if let Some(t) = p.ui.track(&h) {
+                            unsafe { SetCapture(p.hwnd) };
+                            self.drag = Some((n, h, t));
+                            self.slide(m.0);
+                        }
+                    }
                 }
             }
             Ev::Up(h) => {
+                if self.drag.take().is_some() {
+                    self.held = Instant::now();
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 if let Some(n) = self.pane(h) {
                     let hit = self.panes[n].at();
                     if let (Some(a), Some(b)) = (self.panes[n].down.take(), hit) {
@@ -921,9 +1312,36 @@ impl Bar {
                 }
             }
             Ev::Wheel(h, d) => {
-                if self.pane(h).and_then(|n| self.panes[n].at()) == Some(Hit::Volume) {
-                    let _ = self.turn.send(d * 0.02);
+                let Some(n) = self.pane(h).or_else(|| self.panes.iter().position(|p| big(&p.card))) else { return };
+                match self.panes[n].at() {
+                    Some(Hit::Volume) => drop(self.turn.send(Turn::By(d * 0.02))),
+                    Some(Hit::Slide(id, v)) => {
+                        let now = self.model.sounds.iter().find(|s| s.id == id).and_then(|s| match &v {
+                            None => Some(s.volume),
+                            Some(k) => s.voices.iter().find(|x| x.key == *k).map(|x| x.volume),
+                        });
+                        if let Some(x) = now {
+                            self.volume(&id, &v, (((x + d * 0.02) * 100.0).round() / 100.0).clamp(0.0, 1.0));
+                        }
+                    }
+                    _ if big(&self.panes[n].card) => {
+                        self.panes[n].ui.scroll(-d * 90.0);
+                        self.panes[n].dirty = true;
+                    }
+                    _ => {}
                 }
+            }
+            Ev::Away => self.close_card(false),
+            Ev::Typed => self.typed(),
+            Ev::Key(k) => self.key(k),
+            Ev::WinKey => {
+                let m = unsafe {
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p);
+                    MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY)
+                };
+                let n = self.panes.iter().position(|p| p.m.handle == m && !p.full).unwrap_or(0);
+                self.show_card(n, Card::Start);
             }
             Ev::Band(h) => {
                 if let Some(n) = self.pane(h) {
@@ -955,6 +1373,8 @@ impl Bar {
                 self.full();
                 self.raise();
                 self.apps();
+                // ゲームの間と、お試しの間は、Windowsキーに関わらない
+                winkey::set(self.conf.winkey && self.model.replaced && !self.panes.iter().any(|p| p.full));
             }
             Ev::Screen => self.place(),
             Ev::Explorer => conf::log("エクスプローラーが起動し直しました"),
@@ -981,6 +1401,19 @@ impl Bar {
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
                         self.quit = true;
+                    }
+                    // 入力欄での特別なキー。日本語の変換中のキーは、別の番号で来るので混ざらない
+                    if m.message == WM_KEYDOWN && (m.hwnd == self.edit || m.hwnd == self.host) && matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN) {
+                        push(Ev::Key(m.wParam.0 as u16));
+                        continue;
+                    }
+                    if m.message == WM_KEYDOWN && m.hwnd == self.edit && matches!(VIRTUAL_KEY(m.wParam.0 as u16), VK_LEFT | VK_RIGHT) {
+                        push(Ev::Key(m.wParam.0 as u16));
+                    }
+                    // 入力欄の上でのホイールは、一覧を送る
+                    if m.message == WM_MOUSEWHEEL && (m.hwnd == self.edit || m.hwnd == self.host) {
+                        push(Ev::Wheel(0, (m.wParam.0 >> 16) as i16 as f32 / 120.0));
+                        continue;
                     }
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -1012,6 +1445,7 @@ impl Bar {
                 MsgWaitForMultipleObjectsEx(None, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
+        winkey::set(false);
         self.back("", "");
         if let Some(s) = safe::shared() {
             s.clean.store(std::process::id(), SeqCst);
@@ -1064,6 +1498,10 @@ pub fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let one = CreateMutexW(None, false, w!("Local\\NagisaOne"));
         if one.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
+            // お知らせを出している間に、席をふさがない
+            if let Ok(h) = one {
+                let _ = CloseHandle(h);
+            }
             if !auto {
                 say("なぎさはもう動いています。\n終わらせるには、バーを右クリックして「なぎさを終了」を選んでください。");
             }
@@ -1147,6 +1585,10 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         RegisterClassW(&WNDCLASSW { lpszClassName: PANE, ..c });
         RegisterClassW(&WNDCLASSW { lpszClassName: BAND, lpfnWndProc: Some(band), ..c });
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLASS, w!("なぎさ"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).ok()?;
+        RegisterClassW(&WNDCLASSW { lpszClassName: HOST, lpfnWndProc: Some(host), ..c });
+        let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, HOST, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None).ok()?;
+        let edit = CreateWindowExW(Default::default(), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 1, 1, Some(host), None, Some(inst.into()), None).ok()?;
+        let _ = RegisterHotKey(Some(hwnd), 7, MOD_WIN | MOD_NOREPEAT, winkey::SIGN.0 as u32);
         if let Some(s) = safe::shared() {
             s.main.store(std::process::id(), SeqCst);
             s.may_hide.store(0, SeqCst);
@@ -1170,7 +1612,10 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         let (todo, r) = channel();
         feeds::media_thread(r, tell(tx.clone()));
         let (turn, r) = channel();
-        feeds::load_thread(r, tell(tx));
+        sound::thread(r, tell(tx.clone()));
+        let (want, r) = channel();
+        feeds::items_thread(r, tell(tx.clone()));
+        feeds::load_thread(tell(tx));
 
         let mut conf = Conf::load();
         if conf.pins.is_none() {
@@ -1193,7 +1638,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             panes: vec![],
             lively: on.as_bool(),
             text: Type::new(fonts),
-            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None },
+            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 1, 1) },
             infos: vec![],
             desks: vec![],
             icons: HashMap::new(),
@@ -1205,6 +1650,17 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             ask,
             todo,
             turn,
+            want,
+            host,
+            edit,
+            font: HFONT::default(),
+            host_at: Default::default(),
+            before: 0,
+            drag: None,
+            held: Instant::now(),
+            keys: vec![],
+            asked: Default::default(),
+            voices: HashMap::new(),
             news,
             arming: None,
             auto: go.then(|| Instant::now() + Duration::from_secs(if auto { 5 } else { 1 })),

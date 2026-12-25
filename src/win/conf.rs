@@ -40,6 +40,8 @@ pub struct Conf {
     /// 「使う」を押したときのexeの印。作り直したら、もう一度確かめてもらう
     pub confirmed: String,
     pub pins: Option<Vec<Pin>>,
+    /// Windowsキーでも、なぎさのスタートを開く
+    pub winkey: bool,
 }
 impl Conf {
     pub fn load() -> Conf {
@@ -47,6 +49,8 @@ impl Conf {
         for l in std::fs::read_to_string(dir().join("config.txt")).unwrap_or_default().lines() {
             if let Some(v) = l.strip_prefix("confirmed=") {
                 c.confirmed = v.into();
+            } else if l == "winkey=1" {
+                c.winkey = true;
             } else if l == "pins" {
                 c.pins.get_or_insert_default();
             } else if let Some(v) = l.strip_prefix("pin=") {
@@ -60,6 +64,9 @@ impl Conf {
     }
     pub fn save(&self) {
         let mut s = format!("confirmed={}\n", self.confirmed);
+        if self.winkey {
+            s += "winkey=1\n";
+        }
         if let Some(p) = &self.pins {
             s += "pins\n";
             p.iter().for_each(|p| s += &format!("pin={}\t{}\t{}\n", p.id, p.launch, p.name));
@@ -70,9 +77,13 @@ impl Conf {
             let _ = std::fs::rename(a, b);
         }
     }
+    /// exeの中身から作る印。中身が同じなら、アップデートしても確認を繰り返さない
     pub fn stamp() -> String {
-        let m = std::env::current_exe().ok().and_then(|p| p.metadata().ok());
-        let t = m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        format!("{}-{t}-{}", env!("CARGO_PKG_VERSION"), m.map_or(0, |m| m.len()))
+        static ONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        ONE.get_or_init(|| {
+            let b = std::env::current_exe().and_then(std::fs::read).unwrap_or_default();
+            let h = b.iter().fold(0xcbf29ce484222325u64, |h, c| (h ^ *c as u64).wrapping_mul(0x100000001b3));
+            format!("{}-{h:016x}", env!("CARGO_PKG_VERSION"))
+        }).clone()
     }
 }

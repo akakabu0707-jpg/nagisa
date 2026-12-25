@@ -1,15 +1,18 @@
 //! 見た目と動き。Windowsのことは何も知らないので、単体で絵にして確かめられる。
+use crate::cal;
 use crate::paint::{b, Art, Box4, Canvas, Ink, Type};
 use std::rc::Rc;
 use tiny_skia::Pixmap;
 
 /// 窓の高さ。ほとんどは透明で、クリックは下の窓へ通り抜ける。
 pub const TALL: f32 = 300.0;
+/// 大きいカードを開いている間だけの高さ
+pub const TALLER: f32 = 720.0;
 /// Windows 11のタスクバーと同じ高さ
 pub const BAR: f32 = 48.0;
 const ISLE: f32 = 40.0;
 const ICON: f32 = 28.0;
-const REACH: f32 = 120.0;
+const REACH: f32 = 84.0;
 
 const BASE: Ink = Ink(0x0d, 0x18, 0x1e, 0.9);
 const TEXT: Ink = Ink(0xf0, 0xf5, 0xf6, 1.0);
@@ -38,9 +41,39 @@ pub struct Media {
     pub at: f32,
     pub len: f32,
 }
+/// 音の出口（スピーカーやイヤホン）1つ
+#[derive(Clone)]
+pub struct Sound {
+    pub id: String,
+    pub name: String,
+    pub volume: f32,
+    pub mute: bool,
+    /// 今使っている出口
+    pub main: bool,
+    pub voices: Vec<Voice>,
+}
+/// その出口から音を出しているアプリ
+#[derive(Clone)]
+pub struct Voice {
+    pub key: String,
+    pub name: String,
+    pub icon: Option<Rc<Art>>,
+    pub volume: f32,
+    pub mute: bool,
+}
+/// 入っているアプリ
+#[derive(Clone)]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<Rc<Art>>,
+}
 #[derive(Clone, PartialEq)]
 pub enum Card {
     Media,
+    Mixer,
+    Calendar,
+    Start,
     /// 残り秒数
     Confirm(u32),
     Notice(String, String),
@@ -50,6 +83,16 @@ pub struct Model {
     pub media: Option<Media>,
     pub cpu: f32,
     pub mem: f32,
+    pub gpu: Option<f32>,
+    pub sounds: Vec<Sound>,
+    pub items: Vec<Item>,
+    pub pins: Vec<Item>,
+    pub query: String,
+    /// 探して見つかったもの。items の番号
+    pub found: Vec<usize>,
+    /// 矢印キーで選んでいる行
+    pub pick: usize,
+    pub today: (i32, i32, i32),
     pub volume: Option<(f32, bool)>,
     pub date: String,
     pub time: String,
@@ -76,6 +119,22 @@ pub enum Hit {
     Revert,
     Close,
     Bar,
+    Search,
+    /// 起動するアプリ
+    Item(String),
+    Web,
+    Files,
+    Power,
+    Native,
+    Settings,
+    /// この出口に切り替える
+    Use(String),
+    /// 音量のつまみ。出口と、アプリ
+    Slide(String, Option<String>),
+    Mute(String, Option<String>),
+    Month(i32),
+    Notices,
+    SoundSettings,
 }
 
 /// 行き過ぎずに止まるばね
@@ -124,13 +183,19 @@ pub struct Ui {
     card_t: Spring,
     pub hits: Vec<(Box4, Hit)>,
     pub lively: bool,
+    tall: f32,
+    /// 長い一覧の送り
+    pub roll: Spring,
+    roll_most: f32,
+    room: f32,
+    /// 今月から何か月ずらしているか
+    pub month: i32,
+    /// 絵がまだないので、取ってきてほしいアプリ
+    pub need: Vec<String>,
+    /// 検索の文字を打つ場所
+    pub field: Option<Box4>,
 }
 
-/// マウスの近くほど広がる地図。マウスの真下だけは動かないので、狙ったアイコンが逃げない。
-fn stretch(u: f32, amount: f32) -> f32 {
-    let c = u.clamp(-REACH, REACH);
-    u + amount * (c / 2.0 + REACH / std::f32::consts::TAU * (std::f32::consts::PI * c / REACH).sin())
-}
 fn zoom(u: f32, amount: f32) -> f32 {
     let c = (u.abs() / REACH).min(1.0) * std::f32::consts::FRAC_PI_2;
     1.0 + amount * c.cos().powi(2)
@@ -150,7 +215,7 @@ fn clock(s: f32) -> String {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, news: None, card: None, card_t: Spring::default(), hits: vec![], lively: true }
+        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, news: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None }
     }
     pub fn sync(&mut self, apps: &[App]) {
         let first = self.slots.is_empty();
@@ -181,14 +246,34 @@ impl Ui {
     pub fn hit(&self, p: (f32, f32)) -> Option<&Hit> {
         self.hits.iter().rev().find(|(r, _)| r.has(p)).map(|(_, h)| h)
     }
+    /// つまみの溝の場所
+    pub fn track(&self, h: &Hit) -> Option<Box4> {
+        self.hits.iter().rev().find(|(_, x)| x == h).map(|(r, _)| r.grow(-SLACK))
+    }
+    pub fn scroll(&mut self, by: f32) {
+        self.roll.to = (self.roll.to + by).clamp(0.0, self.roll_most);
+    }
+    /// 一覧の中の行が見えるところまで送る
+    pub fn show_row(&mut self, i: usize) {
+        let top = i as f32 * ROW;
+        self.roll.to = self.roll.to.min(top).max(top + ROW - self.room).max(0.0);
+    }
+    /// カードがまだ見えているか（閉じる途中も）
+    pub fn carded(&self) -> bool {
+        self.card.is_some()
+    }
 
     /// 1こま描く。まだ動いているものがあれば true。
     pub fn frame(&mut self, m: &Model, mouse: Option<(f32, f32)>, dt: f32, map: &mut Pixmap, text: &mut Type, scale: f32) -> bool {
         let dt = if self.lively { dt.min(0.034) } else { 10.0 };
         map.fill(tiny_skia::Color::TRANSPARENT);
         self.hits.clear();
+        self.need.clear();
+        self.field = None;
+        self.tall = map.height() as f32 / scale;
+        let tall = self.tall;
         let wide = map.width() as f32 / scale;
-        let cy = TALL - BAR / 2.0;
+        let cy = tall - BAR / 2.0;
         let mut c = Canvas { map, text, s: scale, alpha: 1.0 };
         let mut busy = false;
 
@@ -205,19 +290,20 @@ impl Ui {
             }
         }
         let count = 1.0 + self.slots.iter().map(|s| s.grow.x).sum::<f32>();
-        let step = ((wide - 860.0) / count).clamp(30.0, 44.0);
+        let step = ((wide - 1120.0) / count).clamp(30.0, 44.0);
+        let icon = ICON.min(step - 6.0);
         let total = count * step;
         let left = wide / 2.0 - total / 2.0;
-        let over = mouse.filter(|p| p.1 > TALL - BAR - 8.0 && p.0 > self.dock.0 && p.0 < self.dock.1);
+        let over = mouse.filter(|p| p.1 > tall - BAR - 8.0 && p.0 > self.dock.0 && p.0 < self.dock.1);
         if let Some(p) = over {
             self.last = p.0;
         }
         self.mag.to = over.is_some() as u8 as f32;
         busy |= self.mag.step(dt, 20.0, 0.004);
-        let amount = if self.lively { 0.55 * self.mag.x } else { 0.0 };
+        // その場で大きくなるだけで、場所も幅も変えない。となりのものは動かない
+        let amount = if self.lively { (step - 3.0) / icon - 1.0 } else { 0.0 } * self.mag.x;
         let last = self.last;
-        let put = |x: f32| last + stretch(x - last, amount);
-        self.dock = (put(left) - 7.0, put(left + total) + 7.0);
+        self.dock = (left - 7.0, left + total + 7.0);
         let dock = b(self.dock.0, cy - ISLE / 2.0, self.dock.1 - self.dock.0, ISLE);
         isle(&mut c, dock, BASE);
         self.hits.push((dock, Hit::Bar));
@@ -225,12 +311,12 @@ impl Ui {
         let mut label = None;
         for i in 0..=self.slots.len() {
             let grow = if i == 0 { 1.0 } else { self.slots[i - 1].grow.x.clamp(0.0, 1.0) };
-            let (from, to) = (put(at), put(at + step * grow));
+            let (from, to) = (at, at + step * grow);
             let k = zoom(at + step * grow / 2.0 - last, amount);
             at += step * grow;
             let mid = (from + to) / 2.0;
-            let size = ICON * k * grow;
-            let foot = cy + ICON / 2.0 - 2.0;
+            let size = icon * k * grow;
+            let foot = cy + icon / 2.0 - 2.0;
             let zone = b(from, cy - ISLE / 2.0 - 4.0, to - from, ISLE + 8.0);
             let on = mouse.is_some_and(|p| zone.has(p)) && over.is_some();
             if i == 0 {
@@ -275,6 +361,18 @@ impl Ui {
             }
         }
 
+        // 検索
+        let sw = if wide >= 1500.0 { 168.0 } else { ISLE };
+        let r = b(dock.x - 10.0 - sw, cy - ISLE / 2.0, sw, ISLE);
+        let on = mouse.is_some_and(|p| r.has(p));
+        isle(&mut c, r, BASE.mix(WHITE, if on { 0.08 } else { 0.0 }));
+        glass(&mut c, (r.x + 20.0, cy), SOFT.mix(TEXT, on as u8 as f32));
+        if sw > 60.0 {
+            c.write("アプリを検索", r.x + 38.0, cy, 12.5, false, SOFT);
+        }
+        self.hits.push((r, Hit::Search));
+        let edge = r.x;
+
         // 再生中
         if let Some(n) = &m.media {
             let new = self.show_media.as_ref().is_none_or(|o| o.title != n.title || o.artist != n.artist);
@@ -286,9 +384,9 @@ impl Ui {
         if self.news.is_some_and(|t| t.elapsed().as_secs_f32() > 4.5) {
             self.news = None;
         }
-        let room = (dock.x - 24.0).min(320.0);
+        let room = (edge - 24.0).min(320.0);
         if let Some(n) = &self.show_media {
-            let near = mouse.is_some_and(|p| p.1 > TALL - BAR && p.0 > dock.x - 12.0 - self.media_w.x.max(40.0) && p.0 < dock.x - 6.0);
+            let near = mouse.is_some_and(|p| p.1 > tall - BAR && p.0 > edge - 12.0 - self.media_w.x.max(40.0) && p.0 < edge - 6.0);
             let news = self.news.is_some() && n.playing;
             let tw = c.text.width(&n.title, 13.0 * scale, true) / scale;
             let aw = c.text.width(&n.artist, 11.0 * scale, false) / scale;
@@ -304,7 +402,7 @@ impl Ui {
             busy |= self.media_w.step(dt, 15.0, 0.2);
             let w = self.media_w.x;
             if w > 8.0 {
-                let r = b(dock.x - 10.0 - w, cy - ISLE / 2.0, w, ISLE);
+                let r = b(edge - 10.0 - w, cy - ISLE / 2.0, w, ISLE);
                 c.alpha = (w / ISLE).min(1.0);
                 isle(&mut c, r, BASE.mix(Ink(n.tint.0, n.tint.1, n.tint.2, 0.92), 0.38));
                 let art = b(r.x + 6.0, r.y + 6.0, 28.0, 28.0);
@@ -343,10 +441,11 @@ impl Ui {
                 c.fill(r.grow(-4.0), 16.0, WHITE.a(0.1));
             }
         };
-        let r = b(x, cy - ISLE / 2.0, 140.0, ISLE);
+        let gauges: Vec<(f32, &str)> = [Some((m.cpu, "CPU")), m.gpu.map(|g| (g, "GPU")), Some((m.mem, "メモリ"))].into_iter().flatten().collect();
+        let r = b(x, cy - ISLE / 2.0, 14.0 + gauges.len() as f32 * 63.0, ISLE);
         isle(&mut c, r, BASE);
         hot(r, &mut c);
-        for (i, (v, name)) in [(m.cpu, "CPU"), (m.mem, "メモリ")].into_iter().enumerate() {
+        for (i, (v, name)) in gauges.into_iter().enumerate() {
             let at = (r.x + 23.0 + i as f32 * 63.0, cy);
             c.ring(at, 9.0, 3.0, 1.0, WHITE.a(0.15));
             c.ring(at, 9.0, 3.0, v, if v > 0.9 { WARN } else { MAIN });
@@ -373,6 +472,7 @@ impl Ui {
         c.write(&m.date, z.x + 15.0, cy + 0.5, 12.0, false, SOFT);
         c.write(&m.time, z.x + 24.0 + dw, cy, 15.0, true, TEXT);
         self.hits.push((z, Hit::Clock));
+        let (vol_x, clock_x) = (r.x + vw / 2.0, z.x + z.w / 2.0);
         x += r.w + 8.0;
 
         if m.replaced {
@@ -400,7 +500,7 @@ impl Ui {
             let name = c.text.fit(&name, 12.5 * scale, false, 300.0 * scale);
             let w = c.text.width(&name, 12.5 * scale, false) / scale + 22.0;
             let r = b((mid - w / 2.0).clamp(6.0, wide - w - 6.0), top - 40.0, w, 28.0);
-            c.alpha = if self.lively && mid < dock.x + dock.w { self.mag.x.clamp(0.0, 1.0) } else { 1.0 };
+            c.alpha = if self.lively && mid > dock.x && mid < dock.x + dock.w { self.mag.x.clamp(0.0, 1.0) } else { 1.0 };
             c.fill(r, 9.0, Ink(0x0d, 0x18, 0x1e, 0.96));
             c.edge(r, 9.0, 1.0, WHITE.a(0.12));
             c.write(&name, r.x + 11.0, r.y + 14.0, 12.5, false, TEXT);
@@ -413,21 +513,27 @@ impl Ui {
             if self.card.as_ref().is_some_and(|o| std::mem::discriminant(o) != std::mem::discriminant(k)) {
                 self.card_t.x = 0.0;
             }
+            if self.card.is_none() || self.card_t.x == 0.0 {
+                self.roll = Spring::default();
+                self.month = 0;
+            }
             self.card = Some(k.clone());
         }
+        self.roll.to = self.roll.to.clamp(0.0, self.roll_most.max(0.0));
+        busy |= self.roll.step(dt, 24.0, 0.2);
         busy |= self.card_t.step(dt, 20.0, 0.004);
         let t = self.card_t.x.clamp(0.0, 1.0);
         if t < 0.01 && m.card.is_none() {
             self.card = None;
         }
         if let Some(k) = self.card.clone() {
-            let low = TALL - BAR - 10.0 + (1.0 - t) * 16.0;
+            let low = tall - BAR - 10.0 + (1.0 - t) * 16.0;
             c.alpha = t;
             match k {
                 Card::Media => {
                     if let Some(n) = self.show_media.clone() {
                         let w = 372.0;
-                        let mid = dock.x - 10.0 - self.media_w.x / 2.0;
+                        let mid = edge - 10.0 - self.media_w.x / 2.0;
                         let r = b((mid - w / 2.0).clamp(10.0, wide - w - 10.0), low - 140.0, w, 140.0);
                         plate(&mut c, r, BASE.mix(Ink(n.tint.0, n.tint.1, n.tint.2, 0.97), 0.34));
                         self.hits.push((r, Hit::Bar));
@@ -478,6 +584,9 @@ impl Ui {
                         }
                     }
                 }
+                Card::Mixer => self.mixer(&mut c, m, mouse, (vol_x, low), wide),
+                Card::Calendar => self.calendar(&mut c, m, mouse, (clock_x, low), wide),
+                Card::Start => self.start(&mut c, m, mouse, (dock.x + dock.w / 2.0, tall - BAR - 10.0), wide),
                 Card::Confirm(left) => {
                     let r = b(wide / 2.0 - 220.0, low - 118.0, 440.0, 118.0);
                     plate(&mut c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
@@ -510,14 +619,332 @@ impl Ui {
         }
         busy
     }
+
+    fn mixer(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {
+        let w = 420.0;
+        let high = |s: &Sound| 78.0 + s.voices.len() as f32 * 38.0;
+        let all: f32 = m.sounds.iter().map(|s| high(s) + 10.0).sum::<f32>() - 10.0;
+        let room = all.clamp(60.0, self.tall - BAR - 100.0);
+        self.roll_most = (all - room).max(0.0);
+        let r = b((at.0 - w / 2.0).clamp(10.0, wide - w - 10.0), at.1 - room - 66.0, w, room + 66.0);
+        plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
+        self.hits.push((r, Hit::Bar));
+        c.write("音量", r.x + 20.0, r.y + 26.0, 15.0, true, TEXT);
+        let z = b(r.x + w - 132.0, r.y + 11.0, 118.0, 30.0);
+        button(c, z, "サウンドの設定", mouse, false);
+        self.hits.push((z, Hit::SoundSettings));
+        if m.sounds.is_empty() {
+            c.write("音の出口が見つかりません", r.x + 20.0, r.y + 76.0, 13.0, false, SOFT);
+            return;
+        }
+        let (top, end) = (r.y + 50.0, r.y + 50.0 + room);
+        let mut y = top - self.roll.x;
+        let whole = c.alpha;
+        for s in &m.sounds {
+            let h = high(s);
+            // 枠からはみ出す行は、だんだん薄くする
+            let seen = |y: f32, h: f32| (((y + h).min(end) - y.max(top)) / h).clamp(0.0, 1.0).powi(2);
+            let bx = b(r.x + 10.0, y.max(top), w - 20.0, (y + h).min(end) - y.max(top));
+            if bx.h > 4.0 {
+                c.alpha = whole;
+                c.fill(bx, 14.0, if s.main { MAIN.a(0.13) } else { WHITE.a(0.05) });
+                let a = seen(y, 38.0);
+                if a > 0.02 {
+                    c.alpha = whole * a;
+                    let dot = (bx.x + 20.0, y + 20.0);
+                    c.ring(dot, 6.0, 1.8, 1.0, if s.main { MAIN } else { SOFT });
+                    if s.main {
+                        c.fill(b(dot.0 - 3.0, dot.1 - 3.0, 6.0, 6.0), 3.0, MAIN);
+                    }
+                    let tag = if s.main { "使用中" } else { "これを使う" };
+                    let tw = c.text.width(tag, 12.0 * c.s, true) / c.s;
+                    let head = b(bx.x, y, bx.w, 38.0);
+                    let on = mouse.is_some_and(|p| head.has(p)) && !s.main;
+                    let name = c.text.fit(&s.name, 13.5 * c.s, true, (bx.w - tw - 64.0) * c.s);
+                    c.write(&name, bx.x + 36.0, y + 20.0, 13.5, true, TEXT);
+                    if on {
+                        c.fill(b(bx.x + bx.w - tw - 26.0, y + 8.0, tw + 18.0, 24.0), 8.0, MAIN);
+                    }
+                    c.write(tag, bx.x + bx.w - tw - 17.0, y + 20.0, 12.0, true, if on { Ink(0x06, 0x22, 0x2a, 1.0) } else if s.main { MAIN } else { SOFT });
+                    if a > 0.5 && !s.main {
+                        self.hits.push((head, Hit::Use(s.id.clone())));
+                    }
+                }
+                let a = seen(y + 38.0, 34.0);
+                if a > 0.02 {
+                    c.alpha = whole * a;
+                    let cy = y + 53.0;
+                    let mu = b(bx.x + 8.0, cy - 15.0, 30.0, 30.0);
+                    if mouse.is_some_and(|p| mu.has(p)) {
+                        c.fill(mu, 9.0, WHITE.a(0.12));
+                    }
+                    speaker(c, (mu.mid().0 - 2.0, cy), s.volume, s.mute);
+                    let h = Hit::Slide(s.id.clone(), None);
+                    let t = b(bx.x + 48.0, cy - 3.0, bx.w - 104.0, 6.0);
+                    slider(c, t, s.volume, s.mute, mouse, if s.main { MAIN } else { SOFT });
+                    number(c, bx.x + bx.w - 14.0, cy, s.volume);
+                    if a > 0.5 {
+                        self.hits.push((mu, Hit::Mute(s.id.clone(), None)));
+                        self.hits.push((t.grow(SLACK), h));
+                    }
+                }
+                for (i, v) in s.voices.iter().enumerate() {
+                    let yy = y + 72.0 + i as f32 * 38.0;
+                    let a = seen(yy, 38.0);
+                    if a < 0.02 {
+                        continue;
+                    }
+                    c.alpha = whole * a;
+                    let cy = yy + 19.0;
+                    let mu = b(bx.x + 11.0, cy - 13.0, 26.0, 26.0);
+                    match &v.icon {
+                        Some(i) => c.art(i, mu.grow(-2.0), 0.0),
+                        None => speaker(c, (mu.mid().0 - 2.0, cy), v.volume, v.mute),
+                    }
+                    if v.mute {
+                        c.fill(mu.grow(1.0), 7.0, Ink(0x0d, 0x18, 0x1e, 0.6));
+                        c.line(&[(mu.x + 4.0, mu.y + 4.0), (mu.x + 22.0, mu.y + 22.0)], 2.4, WARN);
+                    } else if mouse.is_some_and(|p| mu.has(p)) {
+                        c.edge(mu.grow(1.0), 7.0, 1.5, WHITE.a(0.4));
+                    }
+                    let n = c.text.fit(&v.name, 12.5 * c.s, false, 116.0 * c.s);
+                    c.write(&n, bx.x + 48.0, cy, 12.5, false, TEXT.a(0.9));
+                    let t = b(bx.x + 176.0, cy - 2.5, bx.w - 232.0, 5.0);
+                    slider(c, t, v.volume, v.mute, mouse, WHITE.a(0.85));
+                    number(c, bx.x + bx.w - 14.0, cy, v.volume);
+                    if a > 0.5 {
+                        self.hits.push((mu, Hit::Mute(s.id.clone(), Some(v.key.clone()))));
+                        self.hits.push((t.grow(SLACK), Hit::Slide(s.id.clone(), Some(v.key.clone()))));
+                    }
+                }
+            }
+            y += h + 10.0;
+        }
+        c.alpha = whole;
+    }
+
+    fn calendar(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {
+        let (y, mo) = cal::shift(m.today.0, m.today.1, self.month);
+        let lead = cal::weekday(y, mo, 1);
+        let rows = (lead + cal::days(y, mo) + 6) / 7;
+        let (w, cell) = (336.0, 44.0);
+        let mut names: Vec<(i32, &str)> = (1..=cal::days(y, mo)).filter_map(|d| cal::holiday(y, mo, d).map(|n| (d, n))).collect();
+        names.truncate(5);
+        let h = 128.0 + rows as f32 * 38.0 + 52.0 + if names.is_empty() { 0.0 } else { 12.0 + names.len().div_ceil(2) as f32 * 20.0 };
+        let r = b((at.0 - w / 2.0).clamp(10.0, wide - w - 10.0), at.1 - h, w, h);
+        plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
+        self.hits.push((r, Hit::Bar));
+        let week = ["日", "月", "火", "水", "木", "金", "土"];
+        c.write(&m.time, r.x + 20.0, r.y + 32.0, 28.0, true, TEXT);
+        let t = format!("{}月{}日 {}曜日", m.today.1, m.today.2, week[cal::weekday(m.today.0, m.today.1, m.today.2) as usize]);
+        let tw = c.text.width(&t, 13.0 * c.s, false) / c.s;
+        c.write(&t, r.x + w - 20.0 - tw, r.y + 34.0, 13.0, false, SOFT);
+        c.fill(b(r.x + 16.0, r.y + 58.0, w - 32.0, 1.0), 0.0, WHITE.a(0.1));
+        c.write(&format!("{y}年 {mo}月"), r.x + 20.0, r.y + 82.0, 15.0, true, TEXT);
+        for (i, by) in [-1, 1].into_iter().enumerate() {
+            let z = b(r.x + w - 82.0 + i as f32 * 34.0, r.y + 67.0, 30.0, 30.0);
+            if mouse.is_some_and(|p| z.has(p)) {
+                c.fill(z, 9.0, WHITE.a(0.12));
+            }
+            let (x, yy, d) = (z.mid().0, z.mid().1, by as f32);
+            c.line(&[(x - 2.5 * d, yy - 5.0), (x + 2.5 * d, yy), (x - 2.5 * d, yy + 5.0)], 1.8, TEXT);
+            self.hits.push((z, Hit::Month(by)));
+        }
+        if self.month != 0 {
+            let z = b(r.x + w - 150.0, r.y + 68.0, 60.0, 28.0);
+            button(c, z, "今月", mouse, false);
+            self.hits.push((z, Hit::Month(0)));
+        }
+        let mid = |i: i32| r.x + 14.0 + cell * (i as f32 + 0.5);
+        let put = |c: &mut Canvas, s: &str, x: f32, y: f32, size: f32, bold: bool, ink: Ink| {
+            let w = c.text.width(s, size * c.s, bold) / c.s;
+            c.write(s, x - w / 2.0, y, size, bold, ink);
+        };
+        const RED: Ink = Ink(0xff, 0x8a, 0x80, 1.0);
+        const BLUE: Ink = Ink(0x8a, 0xb8, 0xff, 1.0);
+        for i in 0..7 {
+            put(c, week[i as usize], mid(i), r.y + 114.0, 11.5, false, [RED, SOFT, SOFT, SOFT, SOFT, SOFT, BLUE][i as usize]);
+        }
+        for d in 1..=cal::days(y, mo) {
+            let n = lead + d - 1;
+            let (i, row) = (n % 7, n / 7);
+            let (x, yy) = (mid(i), r.y + 146.0 + row as f32 * 38.0);
+            let hol = cal::holiday(y, mo, d).is_some();
+            let ink = if i == 0 || hol { RED } else if i == 6 { BLUE } else { TEXT };
+            if (y, mo, d) == m.today {
+                c.fill(b(x - 16.0, yy - 16.0, 32.0, 32.0), 16.0, MAIN);
+                put(c, &d.to_string(), x, yy, 14.0, true, Ink(0x06, 0x22, 0x2a, 1.0));
+            } else {
+                put(c, &d.to_string(), x, yy, 14.0, false, ink);
+            }
+        }
+        let mut yy = r.y + 128.0 + rows as f32 * 38.0;
+        if !names.is_empty() {
+            for (i, (d, n)) in names.iter().enumerate() {
+                c.write(&format!("{d}日 {n}"), r.x + 22.0 + (i % 2) as f32 * 150.0, yy + 12.0 + (i / 2) as f32 * 20.0, 11.5, false, RED.a(0.9));
+            }
+            yy += 12.0 + names.len().div_ceil(2) as f32 * 20.0;
+        }
+        let z = b(r.x + 16.0, yy + 6.0, w - 32.0, 32.0);
+        button(c, z, "Windowsの通知を開く", mouse, false);
+        self.hits.push((z, Hit::Notices));
+    }
+
+    fn start(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {
+        let w = 640.0;
+        let h = (self.tall - BAR - 20.0).min(600.0);
+        let r = b((at.0 - w / 2.0).clamp(10.0, wide - w - 10.0), at.1 - h, w, h);
+        plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
+        self.hits.push((r, Hit::Bar));
+        let s = b(r.x + 18.0, r.y + 18.0, w - 36.0, 44.0);
+        c.fill(s, 14.0, FIELD);
+        c.edge(s, 14.0, 1.6, MAIN.a(0.8));
+        glass(c, (s.x + 22.0, s.mid().1), SOFT);
+        self.field = Some(b(s.x + 42.0, s.y + 11.0, s.w - 56.0, 24.0));
+
+        let foot = r.y + h - 50.0;
+        c.fill(b(r.x + 18.0, foot, w - 36.0, 1.0), 0.0, WHITE.a(0.1));
+        let mut x = r.x + 18.0;
+        for (t, bw, hit) in [("Windowsのスタート", 148.0, Hit::Native), ("設定", 62.0, Hit::Settings)] {
+            let z = b(x, foot + 9.0, bw, 32.0);
+            button(c, z, t, mouse, false);
+            self.hits.push((z, hit));
+            x += bw + 8.0;
+        }
+        let z = b(r.x + w - 18.0 - 84.0, foot + 9.0, 84.0, 32.0);
+        button(c, z, "電源", mouse, false);
+        self.hits.push((z, Hit::Power));
+
+        let (top, end) = (r.y + 74.0, foot - 6.0);
+        let room = end - top;
+        self.room = room;
+        let whole = c.alpha;
+        let seen = |y: f32, h: f32| (((y + h).min(end) - y.max(top)) / h).clamp(0.0, 1.0).powi(2);
+        let mut y = top - self.roll.x;
+        if !m.query.trim().is_empty() {
+            let n = m.found.len();
+            self.roll_most = ((n + 2) as f32 * ROW - room).max(0.0);
+            for i in 0..n + 2 {
+                let a = seen(y, ROW);
+                if a > 0.02 {
+                    c.alpha = whole * a;
+                    let z = b(r.x + 18.0, y, w - 36.0, ROW - 2.0);
+                    if i == m.pick {
+                        c.fill(z, 11.0, MAIN.a(0.22));
+                    } else if mouse.is_some_and(|p| z.has(p)) {
+                        c.fill(z, 11.0, WHITE.a(0.07));
+                    }
+                    let ic = b(z.x + 10.0, z.mid().1 - 14.0, 28.0, 28.0);
+                    let hit = if i < n {
+                        let it = &m.items[m.found[i]];
+                        self.face(c, it, ic);
+                        let t = c.text.fit(&it.name, 14.0 * c.s, true, (z.w - 70.0) * c.s);
+                        c.write(&t, z.x + 52.0, z.mid().1, 14.0, i == m.pick, TEXT);
+                        Hit::Item(it.id.clone())
+                    } else {
+                        glass(c, ic.mid(), MAIN);
+                        let q = c.text.fit(m.query.trim(), 14.0 * c.s, false, 300.0 * c.s);
+                        let (t, hit) = if i == n { (format!("「{q}」をウェブで検索"), Hit::Web) } else { (format!("「{q}」をPCのファイルから探す"), Hit::Files) };
+                        c.write(&t, z.x + 52.0, z.mid().1, 14.0, false, TEXT);
+                        hit
+                    };
+                    if a > 0.4 {
+                        self.hits.push((z, hit));
+                    }
+                }
+                y += ROW;
+            }
+            c.alpha = whole;
+            return;
+        }
+        let (cols, cw, ch) = (6usize, (w - 36.0) / 6.0, 86.0);
+        let grid = |n: usize| n.div_ceil(cols) as f32 * ch;
+        self.roll_most = (30.0 + grid(m.pins.len()) + 40.0 + grid(m.items.len()) - room).max(0.0);
+        for (title, list) in [("ピン留め", &m.pins), ("すべてのアプリ", &m.items)] {
+            let a = seen(y, 28.0);
+            if a > 0.02 {
+                c.alpha = whole * a;
+                c.write(title, r.x + 26.0, y + 14.0, 12.5, true, SOFT);
+            }
+            y += 30.0;
+            for (i, it) in list.iter().enumerate() {
+                let yy = y + (i / cols) as f32 * ch;
+                if yy > end {
+                    break;
+                }
+                let a = seen(yy, ch);
+                if a < 0.02 {
+                    continue;
+                }
+                c.alpha = whole * a;
+                let z = b(r.x + 18.0 + (i % cols) as f32 * cw, yy, cw, ch).grow(-2.0);
+                let on = mouse.is_some_and(|p| z.has(p));
+                if on {
+                    c.fill(z, 12.0, WHITE.a(0.09));
+                }
+                let k = if on { 40.0 } else { 36.0 };
+                self.face(c, it, b(z.mid().0 - k / 2.0, z.y + 28.0 - k / 2.0, k, k));
+                let t = c.text.fit(&it.name, 11.5 * c.s, false, (cw - 14.0) * c.s);
+                let tw = c.text.width(&t, 11.5 * c.s, false) / c.s;
+                c.write(&t, z.mid().0 - tw / 2.0, z.y + 64.0, 11.5, false, TEXT);
+                if a > 0.4 {
+                    self.hits.push((z, Hit::Item(it.id.clone())));
+                }
+            }
+            y += grid(list.len()) + 10.0;
+        }
+        c.alpha = whole;
+        if m.items.is_empty() {
+            c.write("アプリの一覧を読み込んでいます…", r.x + 26.0, end - 24.0, 13.0, false, SOFT);
+        }
+    }
+    fn face(&mut self, c: &mut Canvas, it: &Item, r: Box4) {
+        match &it.icon {
+            Some(a) => c.art(a, r, 0.0),
+            None => {
+                self.need.push(it.id.clone());
+                c.fill(r, r.w * 0.24, WHITE.a(0.1));
+                let ch: String = it.name.chars().take(1).collect();
+                let w = c.text.width(&ch, r.w * 0.45 * c.s, true) / c.s;
+                c.write(&ch, r.mid().0 - w / 2.0, r.mid().1, r.w * 0.45, true, SOFT);
+            }
+        }
+    }
+}
+
+/// 検索の行の高さ
+pub const ROW: f32 = 46.0;
+/// つまみを押しやすくするための余白
+const SLACK: f32 = 11.0;
+/// 文字を打つ場所の色。本物の入力欄にも同じ色を使う
+pub const FIELD: Ink = Ink(0x1b, 0x2a, 0x32, 1.0);
+
+fn button(c: &mut Canvas, z: Box4, s: &str, mouse: Option<(f32, f32)>, strong: bool) {
+    let on = mouse.is_some_and(|p| z.has(p));
+    c.fill(z, 10.0, if strong { MAIN } else { WHITE.a(if on { 0.18 } else { 0.08 }) });
+    let w = c.text.width(s, 12.5 * c.s, false) / c.s;
+    c.write(s, z.mid().0 - w / 2.0, z.mid().1, 12.5, false, TEXT);
+}
+fn slider(c: &mut Canvas, t: Box4, v: f32, mute: bool, mouse: Option<(f32, f32)>, ink: Ink) {
+    let v = v.clamp(0.0, 1.0);
+    let ink = if mute { SOFT.a(0.45) } else { ink };
+    c.fill(t, t.h / 2.0, WHITE.a(0.15));
+    c.fill(b(t.x, t.y, (t.w * v).max(t.h), t.h), t.h / 2.0, ink);
+    let k = if mouse.is_some_and(|p| t.grow(SLACK).has(p)) { 8.0 } else { 6.0 };
+    c.fill(b(t.x + t.w * v - k, t.mid().1 - k, k * 2.0, k * 2.0), k, if mute { SOFT } else { TEXT });
+}
+fn number(c: &mut Canvas, right: f32, y: f32, v: f32) {
+    let s = format!("{:.0}", v * 100.0);
+    let w = c.text.width(&s, 12.5 * c.s, true) / c.s;
+    c.write(&s, right - w, y, 12.5, true, TEXT);
+}
+fn glass(c: &mut Canvas, at: (f32, f32), i: Ink) {
+    c.ring((at.0 - 1.0, at.1 - 1.0), 5.0, 1.7, 1.0, i);
+    c.line(&[(at.0 + 2.8, at.1 + 2.8), (at.0 + 6.2, at.1 + 6.2)], 1.7, i);
 }
 
 fn plate(c: &mut Canvas, r: Box4, ink: Ink) {
-    for (d, a) in [(10.0, 0.025), (6.0, 0.04), (3.0, 0.07), (1.0, 0.1)] {
-        c.fill(b(r.x, r.y + 3.0, r.w, r.h).grow(d), 22.0 + d, Ink(0, 0, 0, a));
-    }
-    c.fill(r, 22.0, ink);
-    c.edge(r, 22.0, 1.0, WHITE.a(0.12));
+    c.plate(r, 22.0, ink);
 }
 fn note(c: &mut Canvas, at: (f32, f32), k: f32, i: Ink) {
     c.fill(b(at.0 - 6.0 * k, at.1 + 2.0 * k, 6.0 * k, 5.0 * k), 2.5 * k, i);
