@@ -79,6 +79,8 @@ pub struct Finder {
     order: Vec<String>,
     /// 前に見た最大化の窓と、色を調べた時刻
     seen: HashMap<(i32, i32, i32, i32), (isize, std::time::Instant, Option<(u8, u8, u8)>)>,
+    /// 最大化の様子が変わった時刻
+    pub turned: Option<std::time::Instant>,
 }
 
 unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
@@ -316,6 +318,10 @@ fn target(lnk: &str) -> Option<String> {
 }
 
 impl Finder {
+    /// 変わってから1.5秒の間
+    pub fn fresh(&self) -> bool {
+        self.turned.is_some_and(|t| t.elapsed().as_millis() < 1500)
+    }
     fn learn(&mut self, id: &str, launch: &str, name: Option<&str>, real: &str) {
         if self.known.contains_key(id) {
             return;
@@ -424,9 +430,13 @@ impl Finder {
             let colour = big.and_then(|h| {
                 let old = self.seen.get(&mon).copied();
                 match old {
-                    Some((w, t, c)) if w == h && t.elapsed().as_millis() < 2500 => c,
+                    // 窓が変わった直後は、開く動きの途中の色を拾うことがあるので、何度も見直す
+                    Some((w, t, c)) if w == h && !self.fresh() && t.elapsed().as_millis() < 900 => c,
                     _ => {
-                        let c = edge_colour(&r, m.work.bottom);
+                        if old.is_none_or(|o| o.0 != h) {
+                            self.turned = Some(std::time::Instant::now());
+                        }
+                        let c = edge_colour(&r, m.work.bottom).or(old.and_then(|o| o.2));
                         self.seen.insert(mon, (h, std::time::Instant::now(), c));
                         c
                     }

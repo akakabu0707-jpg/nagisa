@@ -1,8 +1,9 @@
 //! 音量。出口（スピーカーなど）ごと、アプリごとの音量と、使う出口の切り替え。
 //! 全部このファイルのスレッドの中だけで動く。ここで何か失敗しても、音が変わらないだけで済む。
 #![allow(non_snake_case)]
-use super::apps::{about, path_of, words, Raw};
+use super::apps::{about, path_of, same_app, words, Raw};
 use super::feeds::News;
+use crate::mix::{self, Out, Voice, Wish, SYSTEM};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -14,22 +15,6 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
 #[derive(Clone)]
-pub struct Voice {
-    pub key: String,
-    pub name: String,
-    pub volume: f32,
-    pub mute: bool,
-}
-#[derive(Clone)]
-pub struct Out {
-    pub id: String,
-    pub name: String,
-    pub volume: f32,
-    pub mute: bool,
-    pub main: bool,
-    pub voices: Vec<Voice>,
-}
-#[derive(Clone)]
 pub struct Heard {
     /// 今使っている出口の音量
     pub main: Option<(f32, bool)>,
@@ -37,6 +22,8 @@ pub struct Heard {
     pub outs: Option<Vec<Out>>,
     /// 初めて見たアプリの絵
     pub icons: Vec<(String, Raw)>,
+    /// 約束が変わったので、書き残してほしい
+    pub wishes: Option<Vec<Wish>>,
 }
 pub enum Turn {
     Open(bool),
@@ -64,14 +51,14 @@ unsafe trait IPolicyConfig: IUnknown {
 }
 const POLICY: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
-const SYSTEM: &str = "system";
-
 struct Ears {
     list: IMMDeviceEnumerator,
     names: HashMap<String, String>,
     icons: Vec<(String, Raw)>,
     /// 開いている間は、並びを変えない
     order: Vec<String>,
+    wishes: Vec<Wish>,
+    changed: bool,
 }
 impl Ears {
     fn id(d: &IMMDevice) -> Result<String> {
@@ -103,12 +90,35 @@ impl Ears {
                     continue;
                 }
                 let pid = s.GetProcessId().unwrap_or(0);
-                let key = if s.IsSystemSoundsSession() == HRESULT(0) || pid == 0 { SYSTEM.to_string() } else { path_of(pid) };
+                let key = if s.IsSystemSoundsSession() == HRESULT(0) || pid == 0 { SYSTEM.to_string() } else { same_app(&path_of(pid)) };
                 if let (false, Ok(k)) = (key.is_empty(), s.cast::<ISimpleAudioVolume>()) {
                     v.push((key, pid, k));
                 }
             }
             Ok(v)
+        }
+    }
+    /// 約束したアプリがその出口で鳴り始めていたら、音量を伝えて、約束を消す
+    fn keep(&mut self) {
+        let mut outs: Vec<String> = self.wishes.iter().map(|w| w.out.clone()).collect();
+        outs.sort();
+        outs.dedup();
+        for o in outs {
+            let Ok(voices) = self.device(&o).and_then(|d| Self::voices(&d)) else { continue };
+            let done: Vec<String> = self.wishes.iter().filter(|w| w.out == o).filter(|w| {
+                let mut hit = false;
+                for (_, _, k) in voices.iter().filter(|v| v.0 == w.key) {
+                    unsafe {
+                        hit |= k.SetMasterVolume(w.volume.clamp(0.0, 1.0), std::ptr::null()).is_ok() && k.SetMute(w.mute, std::ptr::null()).is_ok();
+                    }
+                }
+                hit
+            }).map(|w| w.key.clone()).collect();
+            if !done.is_empty() {
+                self.wishes.retain(|w| w.out != o || !done.contains(&w.key));
+                self.changed = true;
+                super::conf::log(&format!("先に決めておいた音量を伝えました（{}件）", done.len()));
+            }
         }
     }
     fn look(&mut self) -> Result<Vec<Out>> {
@@ -143,9 +153,8 @@ impl Ears {
                         };
                         self.names.insert(key.clone(), n);
                     }
-                    voices.push(Voice { name: self.names[&key].clone(), key, volume: v, mute: m });
+                    voices.push(Voice { name: self.names[&key].clone(), key, volume: v, mute: m, live: true });
                 }
-                voices.sort_by(|a, b| (a.key == SYSTEM, &a.name).cmp(&(b.key == SYSTEM, &b.name)));
                 outs.push(Out { main: id == main, id, name: if name.is_empty() { "音の出口".into() } else { name }, volume: k.GetMasterVolumeLevelScalar().unwrap_or(0.0), mute: k.GetMute().is_ok_and(|m| m.as_bool()), voices });
             }
             // 開いたときは使っている出口を一番上に。そのあとは、切り替えても場所を動かさない
@@ -155,6 +164,7 @@ impl Ears {
                     self.order.push(o.id.clone());
                 }
             }
+            mix::fill(&mut outs, &self.wishes);
             outs.sort_by_key(|o| self.order.iter().position(|i| *i == o.id));
             Ok(outs)
         }
@@ -165,7 +175,12 @@ impl Ears {
                 Turn::Open(_) => {}
                 Turn::Set(id, None, v) => Self::knob(&self.device(&id)?)?.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null())?,
                 Turn::Set(id, Some(key), v) => {
-                    for (_, _, k) in Self::voices(&self.device(&id)?)?.into_iter().filter(|x| x.0 == key) {
+                    let all: Vec<_> = Self::voices(&self.device(&id)?)?.into_iter().filter(|x| x.0 == key).collect();
+                    if all.is_empty() {
+                        mix::wish(&mut self.wishes, &id, &key, |w| w.volume = v.clamp(0.0, 1.0));
+                        self.changed = true;
+                    }
+                    for (_, _, k) in all {
                         k.SetMasterVolume(v.clamp(0.0, 1.0), std::ptr::null())?;
                     }
                 }
@@ -175,6 +190,10 @@ impl Ears {
                 }
                 Turn::Mute(id, Some(key)) => {
                     let all: Vec<_> = Self::voices(&self.device(&id)?)?.into_iter().filter(|x| x.0 == key).collect();
+                    if all.is_empty() {
+                        mix::wish(&mut self.wishes, &id, &key, |w| w.mute = !w.mute);
+                        self.changed = true;
+                    }
                     let on = all.iter().all(|x| x.2.GetMute().is_ok_and(|m| m.as_bool()));
                     for (_, _, k) in all {
                         k.SetMute(!on, std::ptr::null())?;
@@ -194,14 +213,15 @@ impl Ears {
     }
 }
 
-pub fn thread(todo: Receiver<Turn>, tell: impl Fn(News) + Send + 'static) {
+pub fn thread(wishes: Vec<Wish>, todo: Receiver<Turn>, tell: impl Fn(News) + Send + 'static) {
     std::thread::spawn(move || {
         let list = unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         };
         let Ok(list) = list else { return super::conf::log("音量の仕組みを使えません") };
-        let mut e = Ears { list, names: HashMap::new(), icons: vec![], order: vec![] };
+        let mut e = Ears { list, names: HashMap::new(), icons: vec![], order: vec![], wishes, changed: false };
+        let mut ticks = 0u32;
         let mut open = false;
         let mut was = None;
         loop {
@@ -229,11 +249,16 @@ pub fn thread(todo: Receiver<Turn>, tell: impl Fn(News) + Send + 'static) {
                     super::conf::log(&format!("音量の操作に失敗: {x}"));
                 }
             }
+            ticks = ticks.wrapping_add(1);
+            // 約束がないときは、何も調べない
+            if !e.wishes.is_empty() && ticks % 2 == 0 {
+                e.keep();
+            }
             let main = e.main().and_then(|d| Ears::knob(&d)).and_then(|k| unsafe { Ok((k.GetMasterVolumeLevelScalar()?, k.GetMute()?.as_bool())) }).ok();
             let outs = open.then(|| e.look().unwrap_or_default());
-            if open || main != was {
+            if open || main != was || e.changed {
                 was = main;
-                tell(News::Sound(Heard { main, outs, icons: std::mem::take(&mut e.icons) }));
+                tell(News::Sound(Heard { main, outs, icons: std::mem::take(&mut e.icons), wishes: std::mem::take(&mut e.changed).then(|| e.wishes.clone()) }));
             }
         }
     });

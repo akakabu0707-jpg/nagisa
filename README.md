@@ -37,6 +37,7 @@ Shiftを押しながら開くと、必ずお試し（元のタスクバーを残
 | `src/win/feeds.rs` | 再生中の曲、CPU・GPU・メモリ |
 | `src/win/sound.rs` | 出口とアプリごとの音量 |
 | `src/win/winkey.rs` | Windowsキー（入れたときだけ動く） |
+| `src/mix.rs` | 出口ごとのアプリの一覧をそろえる計算 |
 | `src/cal.rs` | こよみと祝日 |
 | `src/ui.rs` | 見た目と動き |
 | `src/paint.rs` | 絵を描く道具 |

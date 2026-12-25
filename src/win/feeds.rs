@@ -36,6 +36,8 @@ pub enum News {
 }
 pub enum Ask {
     Look,
+    /// 窓が最大化されたり、前の窓が変わったりした。急いで見直す
+    Turned,
     Pins(Vec<Pin>),
 }
 /// 入っているアプリを調べ、頼まれたアイコンを取ってくる
@@ -70,14 +72,17 @@ pub fn windows_thread(ask: Receiver<Ask>, tell: impl Fn(News) + Send + 'static) 
         let mut f = Finder::default();
         let mut pins = vec![];
         loop {
-            match ask.recv_timeout(Duration::from_millis(1500)) {
+            match ask.recv_timeout(Duration::from_millis(if f.fresh() { 110 } else { 1000 })) {
                 Ok(Ask::Pins(p)) => pins = p,
+                Ok(Ask::Turned) => f.turned = Some(Instant::now()),
                 Ok(Ask::Look) => {
                     // まとめて来るので、少し待って1回で済ませる
                     std::thread::sleep(Duration::from_millis(60));
                     while let Ok(a) = ask.try_recv() {
-                        if let Ask::Pins(p) = a {
-                            pins = p;
+                        match a {
+                            Ask::Pins(p) => pins = p,
+                            Ask::Turned => f.turned = Some(Instant::now()),
+                            Ask::Look => {}
                         }
                     }
                 }

@@ -60,6 +60,8 @@ pub struct Voice {
     pub icon: Option<Rc<Art>>,
     pub volume: f32,
     pub mute: bool,
+    /// 今その出口で鳴らせる状態か。false なら、次に鳴ったときのための設定
+    pub live: bool,
 }
 /// 入っているアプリ
 #[derive(Clone)]
@@ -642,6 +644,9 @@ impl Ui {
         plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
         self.hits.push((r, Hit::Bar));
         c.write("音量", r.x + 20.0, r.y + 26.0, 15.0, true, TEXT);
+        if m.sounds.iter().any(|s| s.voices.iter().any(|v| !v.live)) {
+            c.write("薄いアプリは、次に鳴ったとき反映されます", r.x + 60.0, r.y + 27.0, 11.0, false, SOFT);
+        }
         let z = b(r.x + w - 132.0, r.y + 11.0, 118.0, 30.0);
         button(c, z, "サウンドの設定", mouse, false);
         self.hits.push((z, Hit::SoundSettings));
@@ -744,7 +749,7 @@ impl Ui {
                     if a < 0.02 {
                         continue;
                     }
-                    c.alpha = whole * a;
+                    c.alpha = whole * a * if v.live { 1.0 } else { 0.5 };
                     let cy = yy + 19.0;
                     let mu = b(bx.x + 11.0, cy - 13.0, 26.0, 26.0);
                     match &v.icon {

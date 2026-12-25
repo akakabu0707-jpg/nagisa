@@ -44,6 +44,7 @@ pub struct Conf {
     pub winkey: bool,
     /// 音の出口の並び。上から順に
     pub outs: Vec<String>,
+    pub wishes: Vec<crate::mix::Wish>,
 }
 impl Conf {
     pub fn load() -> Conf {
@@ -53,6 +54,11 @@ impl Conf {
                 c.confirmed = v.into();
             } else if l == "winkey=1" {
                 c.winkey = true;
+            } else if let Some(v) = l.strip_prefix("wish=") {
+                let p: Vec<_> = v.split('\t').collect();
+                if let [out, key, volume, mute] = p[..] {
+                    c.wishes.push(crate::mix::Wish { out: out.into(), key: key.into(), volume: volume.parse().unwrap_or(1.0), mute: mute == "1" });
+                }
             } else if let Some(v) = l.strip_prefix("out=") {
                 c.outs.push(v.into());
             } else if l == "pins" {
@@ -77,6 +83,7 @@ impl Conf {
             s += "winkey=1\n";
         }
         self.outs.iter().for_each(|o| s += &format!("out={o}\n"));
+        self.wishes.iter().for_each(|w| s += &format!("wish={}\t{}\t{:.2}\t{}\n", w.out, w.key, w.volume, w.mute as u8));
         if let Some(p) = &self.pins {
             s += "pins\n";
             p.iter().for_each(|p| s += &format!("pin={}\t{}\t{}\n", p.id, p.launch, p.name));

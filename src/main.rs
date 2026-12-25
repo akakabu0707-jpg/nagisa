@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! なぎさ：必ず元に戻せる、Windows 11用のタスクバー。
 mod cal;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mix;
 mod paint;
 mod ui;
 #[cfg(windows)]
@@ -53,7 +55,7 @@ fn main() {
         p.save_png(format!("/tmp/n{n}.png")).unwrap();
         n += 1;
     };
-    let voice = |n: &str, i, v, mute| Voice { key: n.into(), name: n.into(), icon: i, volume: v, mute };
+    let voice = |n: &str, i, v, mute| Voice { key: n.into(), name: n.into(), icon: i, volume: v, mute, live: n != "Blender" };
     m.sounds = vec![
         Sound { id: "a".into(), name: "スピーカー (USB Audio)".into(), volume: 0.36, mute: false, main: true, voices: vec![voice("Vivaldi", Some(icon(240, 80, 80)), 1.0, false), voice("Blender", Some(icon(240, 130, 40)), 0.55, false), voice("システム音", None, 0.3, true)] },
         Sound { id: "b".into(), name: "ヘッドホン (Bluetooth)".into(), volume: 0.62, mute: false, main: false, voices: vec![voice("Discord", Some(icon(110, 110, 240)), 0.8, false)] },

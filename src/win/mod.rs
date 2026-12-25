@@ -53,6 +53,8 @@ enum Ev {
     /// 帯に触れた
     Band(isize),
     Tick,
+    /// 速いほうの見回り
+    Peep,
     Screen,
     Explorer,
     Shell,
@@ -136,6 +138,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MBUTTONUP => push(Ev::Middle(me)),
             WM_MOUSEWHEEL => push(Ev::Wheel(me, (w.0 >> 16) as i16 as f32 / 120.0)),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_TIMER if w.0 == 2 => push(Ev::Peep),
             WM_TIMER => {
                 // 「生きている」印。画面のスレッドが本当に動いているときだけ増える
                 if let Some(s) = safe::shared() {
@@ -254,6 +257,8 @@ struct Bar {
     drag: Option<(usize, Hit, crate::paint::Box4)>,
     /// 自分で音量を動かした直後は、届いた古い値で戻さない
     held: Instant,
+    /// 前の窓と、最大化・最小化の様子
+    seen: (isize, bool, bool),
     /// カードを開いた直後。ほかの窓に前面を取られたら、取り返す
     grab: Option<(Instant, u32)>,
     /// Windowsキーを離し終わるのを待って開く
@@ -394,7 +399,7 @@ impl Pane {
         let first = self.fade.x < 0.02;
         let mut busy = self.fade.step(dt, 16.0, 0.004);
         let to = self.tone_to();
-        let k = if first { 1.0 } else { 1.0 - (-dt * 9.0).exp() };
+        let k = if first { 1.0 } else { 1.0 - (-dt * 20.0).exp() };
         for i in 0..3 {
             self.tone[i] += (to[i] - self.tone[i]) * k;
             if (to[i] - self.tone[i]).abs() < 0.8 {
@@ -1034,6 +1039,10 @@ impl Bar {
                             self.voices.insert(k, Rc::new(a));
                         }
                     }
+                    if let Some(w) = h.wishes {
+                        self.conf.wishes = w;
+                        self.conf.save();
+                    }
                     if self.drag.is_some() || self.panes.iter().any(|p| p.ui.lift.is_some()) || self.held.elapsed() < Duration::from_millis(600) {
                         continue;
                     }
@@ -1043,7 +1052,7 @@ impl Bar {
                         o.sort_by_key(|o| self.conf.outs.iter().position(|i| *i == o.id).unwrap_or(usize::MAX));
                         self.model.sounds = o.into_iter().map(|o| ui::Sound {
                             id: o.id, name: o.name, volume: o.volume, mute: o.mute, main: o.main,
-                            voices: o.voices.into_iter().map(|v| ui::Voice { icon: self.voices.get(&v.key).cloned(), key: v.key, name: v.name, volume: v.volume, mute: v.mute }).collect(),
+                            voices: o.voices.into_iter().map(|v| ui::Voice { icon: self.voices.get(&v.key).cloned(), key: v.key, name: v.name, volume: v.volume, mute: v.mute, live: v.live }).collect(),
                         }).collect();
                     }
                     self.all_dirty();
@@ -1447,6 +1456,15 @@ impl Bar {
                 // ゲームの間と、お試しの間は、Windowsキーに関わらない
                 winkey::set(self.conf.winkey && self.model.replaced && !self.panes.iter().any(|p| p.full), self.hwnd);
             }
+            Ev::Peep => {
+                // 最大化はWindowsが知らせてくれないので、前の窓だけを軽く見ておく
+                let f = front();
+                let now = unsafe { (f.0 as isize, IsZoomed(f).as_bool(), IsIconic(f).as_bool()) };
+                if now != self.seen {
+                    self.seen = now;
+                    let _ = self.ask.send(Ask::Turned);
+                }
+            }
             Ev::Screen => self.place(),
             Ev::Explorer => conf::log("エクスプローラーが起動し直しました"),
             Ev::Shell => {
@@ -1669,7 +1687,9 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         NAMES.set((RegisterWindowMessageW(w!("SHELLHOOK")), RegisterWindowMessageW(w!("TaskbarCreated"))));
         let _ = RegisterShellHookWindow(hwnd);
         SetTimer(Some(hwnd), 1, 500, None);
+        SetTimer(Some(hwnd), 2, 100, None);
 
+        let mut conf = Conf::load();
         let (tx, news) = channel();
         let to = hwnd.0 as isize;
         let tell = move |tx: Sender<News>| {
@@ -1683,12 +1703,11 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         let (todo, r) = channel();
         feeds::media_thread(r, tell(tx.clone()));
         let (turn, r) = channel();
-        sound::thread(r, tell(tx.clone()));
+        sound::thread(conf.wishes.clone(), r, tell(tx.clone()));
         let (want, r) = channel();
         feeds::items_thread(r, tell(tx.clone()));
         feeds::load_thread(tell(tx));
 
-        let mut conf = Conf::load();
         if conf.pins.is_none() {
             conf.pins = Some(apps::import());
             conf.save();
@@ -1729,6 +1748,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             before: 0,
             drag: None,
             held: Instant::now(),
+            seen: Default::default(),
             grab: None,
             soon: None,
             keys: vec![],
