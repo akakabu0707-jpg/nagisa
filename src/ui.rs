@@ -132,6 +132,8 @@ pub enum Hit {
     /// 音量のつまみ。出口と、アプリ
     Slide(String, Option<String>),
     Mute(String, Option<String>),
+    /// 出口の並べ替えの持ち手
+    Grip(String),
     Month(i32),
     Notices,
     SoundSettings,
@@ -184,6 +186,14 @@ pub struct Ui {
     pub hits: Vec<(Box4, Hit)>,
     pub lively: bool,
     tall: f32,
+    /// 持ち上げている出口と、マウスの高さ
+    pub lift: Option<(String, f32)>,
+    /// 出口ごとの、一覧の中での高さ。入れ替わるとすべって動く
+    rows: Vec<(String, Spring)>,
+    /// 出口の箱の、今の場所（上端、下端）
+    pub boxes: Vec<(String, f32, f32)>,
+    dt: f32,
+    slid: bool,
     /// 長い一覧の送り
     pub roll: Spring,
     roll_most: f32,
@@ -215,7 +225,7 @@ fn clock(s: f32) -> String {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, news: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None }
+        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, news: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None }
     }
     pub fn sync(&mut self, apps: &[App]) {
         let first = self.slots.is_empty();
@@ -270,6 +280,8 @@ impl Ui {
         self.hits.clear();
         self.need.clear();
         self.field = None;
+        self.boxes.clear();
+        (self.dt, self.slid) = (dt, false);
         self.tall = map.height() as f32 / scale;
         let tall = self.tall;
         let wide = map.width() as f32 / scale;
@@ -617,7 +629,7 @@ impl Ui {
                 }
             }
         }
-        busy
+        busy | self.slid
     }
 
     fn mixer(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {
@@ -638,20 +650,55 @@ impl Ui {
             return;
         }
         let (top, end) = (r.y + 50.0, r.y + 50.0 + room);
-        let mut y = top - self.roll.x;
         let whole = c.alpha;
+        self.rows.retain(|(id, _)| m.sounds.iter().any(|s| s.id == *id));
+        let mut at = 0.0;
+        // 持ち上げているものは、最後に描いて一番手前に
+        let mut order: Vec<(&Sound, f32)> = vec![];
         for s in &m.sounds {
+            let i = self.rows.iter().position(|(id, _)| *id == s.id).unwrap_or_else(|| {
+                self.rows.push((s.id.clone(), Spring::at(at)));
+                self.rows.len() - 1
+            });
+            let r = &mut self.rows[i].1;
+            r.to = at;
+            self.slid |= r.step(self.dt, 26.0, 0.2);
+            order.push((s, r.x));
+            at += high(s) + 10.0;
+        }
+        let held = self.lift.clone();
+        if let Some((id, my)) = &held {
+            if let Some(o) = order.iter_mut().find(|(s, _)| s.id == *id) {
+                o.1 = my - top + self.roll.x - 20.0;
+            }
+            order.sort_by_key(|(s, _)| s.id == *id);
+        }
+        for (s, row) in order {
             let h = high(s);
+            let up = held.as_ref().is_some_and(|(id, _)| *id == s.id);
+            let y = top - self.roll.x + row;
+            self.boxes.push((s.id.clone(), y, y + h));
             // 枠からはみ出す行は、だんだん薄くする
             let seen = |y: f32, h: f32| (((y + h).min(end) - y.max(top)) / h).clamp(0.0, 1.0).powi(2);
             let bx = b(r.x + 10.0, y.max(top), w - 20.0, (y + h).min(end) - y.max(top));
             if bx.h > 4.0 {
                 c.alpha = whole;
-                c.fill(bx, 14.0, if s.main { MAIN.a(0.13) } else { WHITE.a(0.05) });
+                if up {
+                    c.fill(bx.grow(2.0), 15.0, Ink(0x1d, 0x30, 0x39, 1.0));
+                    c.edge(bx.grow(2.0), 15.0, 1.4, MAIN);
+                } else {
+                    c.fill(bx, 14.0, if s.main { MAIN.a(0.13) } else { WHITE.a(0.05) });
+                }
                 let a = seen(y, 38.0);
                 if a > 0.02 {
                     c.alpha = whole * a;
-                    let dot = (bx.x + 20.0, y + 20.0);
+                    let grip = b(bx.x + 2.0, y + 4.0, 24.0, 32.0);
+                    let near = up || mouse.is_some_and(|p| grip.has(p));
+                    for k in 0..6 {
+                        let (gx, gy) = (bx.x + 11.0 + (k % 2) as f32 * 5.0, y + 14.5 + (k / 2) as f32 * 5.5);
+                        c.fill(b(gx - 1.3, gy - 1.3, 2.6, 2.6), 1.3, if near { TEXT } else { SOFT.a(0.6) });
+                    }
+                    let dot = (bx.x + 36.0, y + 20.0);
                     c.ring(dot, 6.0, 1.8, 1.0, if s.main { MAIN } else { SOFT });
                     if s.main {
                         c.fill(b(dot.0 - 3.0, dot.1 - 3.0, 6.0, 6.0), 3.0, MAIN);
@@ -660,14 +707,17 @@ impl Ui {
                     let tw = c.text.width(tag, 12.0 * c.s, true) / c.s;
                     let head = b(bx.x, y, bx.w, 38.0);
                     let on = mouse.is_some_and(|p| head.has(p)) && !s.main;
-                    let name = c.text.fit(&s.name, 13.5 * c.s, true, (bx.w - tw - 64.0) * c.s);
-                    c.write(&name, bx.x + 36.0, y + 20.0, 13.5, true, TEXT);
+                    let name = c.text.fit(&s.name, 13.5 * c.s, true, (bx.w - tw - 80.0) * c.s);
+                    c.write(&name, bx.x + 51.0, y + 20.0, 13.5, true, TEXT);
                     if on {
                         c.fill(b(bx.x + bx.w - tw - 26.0, y + 8.0, tw + 18.0, 24.0), 8.0, MAIN);
                     }
                     c.write(tag, bx.x + bx.w - tw - 17.0, y + 20.0, 12.0, true, if on { Ink(0x06, 0x22, 0x2a, 1.0) } else if s.main { MAIN } else { SOFT });
                     if a > 0.5 && !s.main {
                         self.hits.push((head, Hit::Use(s.id.clone())));
+                    }
+                    if a > 0.5 {
+                        self.hits.push((grip, Hit::Grip(s.id.clone())));
                     }
                 }
                 let a = seen(y + 38.0, 34.0);
@@ -718,7 +768,6 @@ impl Ui {
                     }
                 }
             }
-            y += h + 10.0;
         }
         c.alpha = whole;
     }

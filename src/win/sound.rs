@@ -40,8 +40,6 @@ pub struct Heard {
 }
 pub enum Turn {
     Open(bool),
-    /// 使っている出口を、少しだけ上げ下げ
-    By(f32),
     Set(String, Option<String>, f32),
     Mute(String, Option<String>),
     Use(String),
@@ -165,11 +163,6 @@ impl Ears {
         unsafe {
             match t {
                 Turn::Open(_) => {}
-                Turn::By(d) => {
-                    let k = Self::knob(&self.main()?)?;
-                    let v = ((k.GetMasterVolumeLevelScalar()? + d) * 100.0).round().clamp(0.0, 100.0) / 100.0;
-                    k.SetMasterVolumeLevelScalar(v, std::ptr::null())?;
-                }
                 Turn::Set(id, None, v) => Self::knob(&self.device(&id)?)?.SetMasterVolumeLevelScalar(v.clamp(0.0, 1.0), std::ptr::null())?,
                 Turn::Set(id, Some(key), v) => {
                     for (_, _, k) in Self::voices(&self.device(&id)?)?.into_iter().filter(|x| x.0 == key) {

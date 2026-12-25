@@ -145,7 +145,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => push(Ev::Screen),
             WM_CLOSE => push(Ev::Quit),
-            WM_HOTKEY => push(Ev::WinKey),
+            winkey::PRESSED => push(Ev::WinKey),
             WM_QUERYENDSESSION => return LRESULT(1),
             WM_ENDSESSION => {
                 if w.0 != 0 {
@@ -254,6 +254,10 @@ struct Bar {
     drag: Option<(usize, Hit, crate::paint::Box4)>,
     /// 自分で音量を動かした直後は、届いた古い値で戻さない
     held: Instant,
+    /// カードを開いた直後。ほかの窓に前面を取られたら、取り返す
+    grab: Option<(Instant, u32)>,
+    /// Windowsキーを離し終わるのを待って開く
+    soon: Option<Instant>,
     /// 探すときの形にした名前
     keys: Vec<String>,
     asked: std::collections::HashSet<String>,
@@ -535,14 +539,73 @@ impl Bar {
             let _ = SetLayeredWindowAttributes(self.host, COLORREF(0), 1, LWA_ALPHA);
             let _ = SetWindowPos(self.host, Some(HWND_TOPMOST), m.left, m.bottom - 1, 1, 1, SWP_SHOWWINDOW);
             self.host_at = Default::default();
+        }
+        self.take();
+        self.grab = Some((Instant::now(), 0));
+        EVENTS.with_borrow_mut(|v| v.retain(|e| !matches!(e, Ev::Away)));
+    }
+    /// 文字を打てるように、前面に出る
+    fn take(&self) {
+        unsafe {
+            winkey::tap();
             let _ = SetForegroundWindow(self.host);
             let _ = SetFocus(Some(self.edit));
         }
-        EVENTS.with_borrow_mut(|v| v.retain(|e| !matches!(e, Ev::Away)));
+    }
+    /// 開いてから0.7秒の間は、前面にいるかを見張る
+    fn hold(&mut self) {
+        if self.soon.is_some_and(|t| t.elapsed() > Duration::from_millis(40)) {
+            self.soon = None;
+            let m = unsafe {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY)
+            };
+            let n = self.panes.iter().position(|p| p.m.handle == m && !p.full).unwrap_or(0);
+            self.show_card(n, Card::Start);
+        }
+        let Some((since, tries)) = self.grab else { return };
+        if !self.panes.iter().any(|p| big(&p.card)) {
+            self.grab = None;
+            return;
+        }
+        let f = unsafe { GetForegroundWindow() };
+        if f != self.host {
+            if tries < 8 {
+                let mut c = [0u16; 64];
+                let n = unsafe { GetClassNameW(f, &mut c) } as usize;
+                conf::log(&format!("前面を取り直します（{}回目、相手の種類: {}）", tries + 1, String::from_utf16_lossy(&c[..n])));
+                self.grab = Some((since, tries + 1));
+                self.take();
+            }
+        }
+        if since.elapsed() > Duration::from_millis(700) {
+            self.grab = None;
+            if unsafe { GetForegroundWindow() } != self.host {
+                conf::log("前面に出られませんでした");
+            }
+        }
+    }
+    /// 持ち上げた出口が、ほかの出口の真ん中を越えたら入れ替える
+    fn lift(&mut self, n: usize, y: f32) {
+        self.held = Instant::now();
+        let Some((id, _)) = self.panes[n].ui.lift.clone() else { return };
+        self.panes[n].ui.lift = Some((id.clone(), y));
+        self.panes[n].dirty = true;
+        let Some(me) = self.model.sounds.iter().position(|s| s.id == id) else { return };
+        let mid = |i: usize| self.panes[n].ui.boxes.iter().find(|b| b.0 == self.model.sounds[i].id).map(|b| (b.1 + b.2) / 2.0);
+        let top = y - 20.0;
+        let bottom = self.panes[n].ui.boxes.iter().find(|b| b.0 == id).map_or(y, |b| top + b.2 - b.1);
+        if me > 0 && mid(me - 1).is_some_and(|m| top < m) {
+            self.model.sounds.swap(me, me - 1);
+        } else if me + 1 < self.model.sounds.len() && mid(me + 1).is_some_and(|m| bottom > m) {
+            self.model.sounds.swap(me, me + 1);
+        }
     }
     /// back: 前に使っていた窓へ戻すか
     fn close_card(&mut self, back: bool) {
         self.drag = None;
+        self.panes.iter_mut().for_each(|p| p.ui.lift = None);
         if !self.panes.iter().any(|p| big(&p.card)) {
             return;
         }
@@ -971,11 +1034,13 @@ impl Bar {
                             self.voices.insert(k, Rc::new(a));
                         }
                     }
-                    if self.drag.is_some() || self.held.elapsed() < Duration::from_millis(600) {
+                    if self.drag.is_some() || self.panes.iter().any(|p| p.ui.lift.is_some()) || self.held.elapsed() < Duration::from_millis(600) {
                         continue;
                     }
                     self.model.volume = h.main;
-                    if let Some(o) = h.outs {
+                    if let Some(mut o) = h.outs {
+                        // 自分で決めた並びがあれば、その順に
+                        o.sort_by_key(|o| self.conf.outs.iter().position(|i| *i == o.id).unwrap_or(usize::MAX));
                         self.model.sounds = o.into_iter().map(|o| ui::Sound {
                             id: o.id, name: o.name, volume: o.volume, mute: o.mute, main: o.main,
                             voices: o.voices.into_iter().map(|v| ui::Voice { icon: self.voices.get(&v.key).cloned(), key: v.key, name: v.name, volume: v.volume, mute: v.mute }).collect(),
@@ -1088,7 +1153,7 @@ impl Bar {
                 }
                 let _ = self.turn.send(Turn::Mute(id, v));
             }
-            Hit::Slide(..) => {}
+            Hit::Slide(..) | Hit::Grip(_) => {}
             Hit::Month(0) => self.panes[n].ui.month = 0,
             Hit::Month(d) => self.panes[n].ui.month += d,
             Hit::Stats => apps::open("taskmgr.exe"),
@@ -1260,6 +1325,10 @@ impl Bar {
                     let p = &mut self.panes[n];
                     p.mouse = Some((x / p.m.scale, y / p.m.scale));
                     p.dirty = true;
+                    if p.ui.lift.is_some() {
+                        let y = y / p.m.scale;
+                        self.lift(n, y);
+                    }
                 }
             }
             Ev::Leave(h) => {
@@ -1274,7 +1343,12 @@ impl Bar {
                 if let Some(n) = self.pane(h) {
                     let p = &mut self.panes[n];
                     p.down = p.at();
-                    if let (Some(h @ Hit::Slide(..)), Some(m)) = (p.down.clone(), p.mouse) {
+                    if let (Some(Hit::Grip(id)), Some(m)) = (p.down.clone(), p.mouse) {
+                        unsafe { SetCapture(p.hwnd) };
+                        p.ui.lift = Some((id, m.1));
+                        p.dirty = true;
+                        self.held = Instant::now();
+                    } else if let (Some(h @ Hit::Slide(..)), Some(m)) = (p.down.clone(), p.mouse) {
                         if let Some(t) = p.ui.track(&h) {
                             unsafe { SetCapture(p.hwnd) };
                             self.drag = Some((n, h, t));
@@ -1284,6 +1358,18 @@ impl Bar {
                 }
             }
             Ev::Up(h) => {
+                if self.panes.iter_mut().any(|p| p.ui.lift.take().is_some()) {
+                    self.held = Instant::now();
+                    // つながっていない出口の順番も忘れないように、後ろに残す
+                    let mut v: Vec<String> = self.model.sounds.iter().map(|s| s.id.clone()).collect();
+                    v.extend(self.conf.outs.iter().filter(|o| !v.contains(o)).cloned().collect::<Vec<_>>());
+                    self.conf.outs = v;
+                    self.conf.save();
+                    self.all_dirty();
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 if self.drag.take().is_some() {
                     self.held = Instant::now();
                     unsafe {
@@ -1313,36 +1399,21 @@ impl Bar {
             }
             Ev::Wheel(h, d) => {
                 let Some(n) = self.pane(h).or_else(|| self.panes.iter().position(|p| big(&p.card))) else { return };
-                match self.panes[n].at() {
-                    Some(Hit::Volume) => drop(self.turn.send(Turn::By(d * 0.02))),
-                    Some(Hit::Slide(id, v)) => {
-                        let now = self.model.sounds.iter().find(|s| s.id == id).and_then(|s| match &v {
-                            None => Some(s.volume),
-                            Some(k) => s.voices.iter().find(|x| x.key == *k).map(|x| x.volume),
-                        });
-                        if let Some(x) = now {
-                            self.volume(&id, &v, (((x + d * 0.02) * 100.0).round() / 100.0).clamp(0.0, 1.0));
-                        }
-                    }
-                    _ if big(&self.panes[n].card) => {
-                        self.panes[n].ui.scroll(-d * 90.0);
-                        self.panes[n].dirty = true;
-                    }
-                    _ => {}
+                // 音量はホイールでは変えない。うっかり変わってしまうため
+                if big(&self.panes[n].card) {
+                    self.panes[n].ui.scroll(-d * 90.0);
+                    self.panes[n].dirty = true;
                 }
             }
-            Ev::Away => self.close_card(false),
+            Ev::Away => {
+                // 開いた直後に取られたときは、閉じずに取り返す
+                if self.grab.is_none() {
+                    self.close_card(false);
+                }
+            }
             Ev::Typed => self.typed(),
             Ev::Key(k) => self.key(k),
-            Ev::WinKey => {
-                let m = unsafe {
-                    let mut p = POINT::default();
-                    let _ = GetCursorPos(&mut p);
-                    MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY)
-                };
-                let n = self.panes.iter().position(|p| p.m.handle == m && !p.full).unwrap_or(0);
-                self.show_card(n, Card::Start);
-            }
+            Ev::WinKey => self.soon = Some(Instant::now()),
             Ev::Band(h) => {
                 if let Some(n) = self.pane(h) {
                     let (r, k) = (self.model.replaced, self.model.peeking);
@@ -1374,7 +1445,7 @@ impl Bar {
                 self.raise();
                 self.apps();
                 // ゲームの間と、お試しの間は、Windowsキーに関わらない
-                winkey::set(self.conf.winkey && self.model.replaced && !self.panes.iter().any(|p| p.full));
+                winkey::set(self.conf.winkey && self.model.replaced && !self.panes.iter().any(|p| p.full), self.hwnd);
             }
             Ev::Screen => self.place(),
             Ev::Explorer => conf::log("エクスプローラーが起動し直しました"),
@@ -1423,6 +1494,7 @@ impl Bar {
                 self.handle(e);
             }
             self.receive();
+            self.hold();
             let busy = |b: &Bar| b.panes.iter().any(|p| p.busy && !p.full);
             if self.panes.iter().any(|p| (p.dirty || p.busy) && !p.full) && !self.quit {
                 let t = Instant::now();
@@ -1442,10 +1514,10 @@ impl Bar {
                 }
             }
             unsafe {
-                MsgWaitForMultipleObjectsEx(None, 1000, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                MsgWaitForMultipleObjectsEx(None, if self.grab.is_some() || self.soon.is_some() { 30 } else { 1000 }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
-        winkey::set(false);
+        winkey::set(false, self.hwnd);
         self.back("", "");
         if let Some(s) = safe::shared() {
             s.clean.store(std::process::id(), SeqCst);
@@ -1588,7 +1660,6 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         RegisterClassW(&WNDCLASSW { lpszClassName: HOST, lpfnWndProc: Some(host), ..c });
         let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, HOST, w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None).ok()?;
         let edit = CreateWindowExW(Default::default(), w!("EDIT"), w!(""), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32), 0, 0, 1, 1, Some(host), None, Some(inst.into()), None).ok()?;
-        let _ = RegisterHotKey(Some(hwnd), 7, MOD_WIN | MOD_NOREPEAT, winkey::SIGN.0 as u32);
         if let Some(s) = safe::shared() {
             s.main.store(std::process::id(), SeqCst);
             s.may_hide.store(0, SeqCst);
@@ -1658,6 +1729,8 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             before: 0,
             drag: None,
             held: Instant::now(),
+            grab: None,
+            soon: None,
             keys: vec![],
             asked: Default::default(),
             voices: HashMap::new(),

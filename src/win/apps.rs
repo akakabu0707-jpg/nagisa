@@ -51,7 +51,7 @@ pub struct Desk {
 /// 同じアプリなのに、ピン留めと窓でexeが違うものをそろえる。
 /// - Discordなど: ピンは `…\\Discord\\Update.exe`、窓は `…\\Discord\\app-1.2.3\\Discord.exe`
 /// - Steam: ピンは `…\\Steam\\steam.exe`、窓は `…\\Steam\\bin\\…\\steamwebhelper.exe`
-fn same_app(low: &str) -> String {
+pub fn same_app(low: &str) -> String {
     let p: Vec<&str> = low.split('\\').collect();
     let n = p.len();
     if n > 2 && p[n - 2].strip_prefix("app-").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())) {
@@ -177,10 +177,19 @@ fn item_name(i: &IShellItem) -> Option<String> {
 fn picture(i: &IShellItem) -> Option<Raw> {
     unsafe {
         let f: IShellItemImageFactory = i.cast().ok()?;
-        let bmp = f.GetImage(SIZE { cx: 96, cy: 96 }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()?;
-        let r = pixels(bmp);
-        let _ = DeleteObject(bmp.into());
-        r
+        // 大きい絵を持っていない古いアプリでは、Windowsが「枠の真ん中に小さい絵」を返してくる。
+        // その場合は、枠が付かない大きさまで下げて頼み直す
+        for n in [96, 48, 32, 16] {
+            let Ok(bmp) = f.GetImage(SIZE { cx: n, cy: n }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT) else { continue };
+            let r = pixels(bmp);
+            let _ = DeleteObject(bmp.into());
+            if let Some(r) = r {
+                if n == 16 || !r.framed() {
+                    return Some(r.trimmed());
+                }
+            }
+        }
+        None
     }
 }
 fn pixels(bmp: HBITMAP) -> Option<Raw> {
@@ -233,6 +242,47 @@ fn old_icon(path: &str) -> Option<Raw> {
     }
 }
 impl Raw {
+    fn px(&self, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * self.0 + x) * 4) as usize;
+        [self.2[i], self.2[i + 1], self.2[i + 2], self.2[i + 3]]
+    }
+    /// 一番外側だけに細い線があって、そのすぐ内側が空いている
+    pub fn framed(&self) -> bool {
+        let (w, h) = (self.0, self.1);
+        if w < 24 || h < 24 {
+            return false;
+        }
+        let ring = |d: u32| (d..w - d).flat_map(move |x| [(x, d), (x, h - 1 - d)]).chain((d..h - d).flat_map(move |y| [(d, y), (w - 1 - d, y)]));
+        let seen = |d: u32| {
+            let (n, all) = ring(d).fold((0, 0), |(n, all), (x, y)| (n + (self.px(x, y)[3] > 8) as u32, all + 1));
+            n as f32 / all as f32
+        };
+        (0..3).any(|d| seen(d) > 0.85) && seen(5) < 0.05 && seen(8) < 0.05
+    }
+    /// 小さい絵が広い余白の中にあるときは、余白を落とす
+    pub fn trimmed(self) -> Raw {
+        let (w, h) = (self.0, self.1);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if self.px(x, y)[3] > 16 {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                }
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return self;
+        }
+        let side = (x1 - x0).max(y1 - y0);
+        // ふつうのアイコンの余白はそのまま。半分より小さいときだけ
+        if side * 100 > w.min(h) * 55 || side < 8 {
+            return self;
+        }
+        let (ox, oy) = ((x0 + x1).saturating_sub(side) / 2, (y0 + y1).saturating_sub(side) / 2);
+        let (ox, oy) = (ox.min(w - side), oy.min(h - side));
+        let v = (0..side * side).flat_map(|i| self.px(ox + i % side, oy + i / side)).collect();
+        Raw(side, side, v)
+    }
     pub fn art(&self) -> Option<Art> {
         Art::new(self.0, self.1, &self.2)
     }
@@ -248,7 +298,7 @@ pub fn import() -> Vec<Pin> {
     files.sort();
     for f in files {
         let Some(t) = target(&f.to_string_lossy()).filter(|t| t.to_lowercase().ends_with(".exe")) else { continue };
-        let id = t.to_lowercase();
+        let id = same_app(&t.to_lowercase());
         if !v.iter().any(|p| p.id == id) {
             v.push(Pin { id, launch: f.to_string_lossy().into(), name: f.file_stem().unwrap_or_default().to_string_lossy().into() });
         }
@@ -296,7 +346,7 @@ impl Finder {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
             let mut real = String::new();
-            let id = match self.owner.get(&key) {
+            let mut id = match self.owner.get(&key) {
                 Some((p, id)) if *p == pid => id.clone(),
                 _ => {
                     let (path, pack) = process(pid);
@@ -311,6 +361,14 @@ impl Finder {
                 continue;
             }
             if !real.is_empty() {
+                if !pins.iter().any(|p| p.id == id) {
+                    // 場所が違っても、名前が同じならピンと同じアプリとみなす（Discordの新旧の置き場所など）
+                    let n = if id.contains('!') { item(&format!("shell:AppsFolder\\{id}")).as_ref().and_then(item_name) } else { described(&real) };
+                    if let Some(p) = n.and_then(|n| pins.iter().find(|p| p.name.eq_ignore_ascii_case(&n))) {
+                        self.owner.insert(key, (pid, p.id.clone()));
+                        id = p.id.clone();
+                    }
+                }
                 // ピン留めしてあるアプリは、ピンの名前と開き方を使う
                 let pin = pins.iter().find(|p| p.id == id);
                 let real = if id.contains('!') && !id.contains('\\') { id.clone() } else { real };
@@ -509,19 +567,39 @@ pub fn path_of(pid: u32) -> String {
 
 /// 窓を前に出す。もう前にあれば、しまう。
 pub fn toggle(h: isize, front: bool) {
-    let h = HWND(h as _);
     unsafe {
-        if front && !IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_MINIMIZE);
+        let w = HWND(h as _);
+        if front && !IsIconic(w).as_bool() {
+            let _ = ShowWindowAsync(w, SW_MINIMIZE);
             return;
         }
-        if IsIconic(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_RESTORE);
+        // 前に出てよい順番は、今クリックを受けた自分にある。待つのは別のスレッドで
+        super::winkey::tap();
+        if !IsIconic(w).as_bool() {
+            if !SetForegroundWindow(w).as_bool() {
+                SwitchToThisWindow(w, true);
+            }
+            return;
         }
-        if !SetForegroundWindow(h).as_bool() || IsIconic(h).as_bool() {
-            SwitchToThisWindow(h, true);
-        }
+        // しまう前が最大化なら、最大化で戻す。命令は1回だけ。2回送ると、最大化が解けてしまう
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let big = GetWindowPlacement(w, &mut p).is_ok() && p.flags.contains(WPF_RESTORETOMAXIMIZED);
+        let _ = ShowWindowAsync(w, if big { SW_SHOWMAXIMIZED } else { SW_RESTORE });
     }
+    std::thread::spawn(move || unsafe {
+        let w = HWND(h as _);
+        for _ in 0..40 {
+            if !IsIconic(w).as_bool() {
+                if GetForegroundWindow() != w {
+                    let _ = SetForegroundWindow(w);
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        // 管理者として動いているアプリには、上の頼み方が届かない
+        SwitchToThisWindow(w, true);
+    });
 }
 pub fn open(what: &str) {
     let what = what.to_string();

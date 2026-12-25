@@ -42,6 +42,8 @@ pub struct Conf {
     pub pins: Option<Vec<Pin>>,
     /// Windowsキーでも、なぎさのスタートを開く
     pub winkey: bool,
+    /// 音の出口の並び。上から順に
+    pub outs: Vec<String>,
 }
 impl Conf {
     pub fn load() -> Conf {
@@ -51,12 +53,19 @@ impl Conf {
                 c.confirmed = v.into();
             } else if l == "winkey=1" {
                 c.winkey = true;
+            } else if let Some(v) = l.strip_prefix("out=") {
+                c.outs.push(v.into());
             } else if l == "pins" {
                 c.pins.get_or_insert_default();
             } else if let Some(v) = l.strip_prefix("pin=") {
                 let p: Vec<_> = v.split('\t').collect();
                 if let [id, launch, name] = p[..] {
-                    c.pins.get_or_insert_default().push(Pin { id: id.into(), launch: launch.into(), name: name.into() });
+                    // 版の番号が入った場所で覚えていたものは、番号のない形に直す
+                    let id = super::apps::same_app(id);
+                    let v = c.pins.get_or_insert_default();
+                    if !v.iter().any(|p| p.id == id) {
+                        v.push(Pin { id, launch: launch.into(), name: name.into() });
+                    }
                 }
             }
         }
@@ -67,6 +76,7 @@ impl Conf {
         if self.winkey {
             s += "winkey=1\n";
         }
+        self.outs.iter().for_each(|o| s += &format!("out={o}\n"));
         if let Some(p) = &self.pins {
             s += "pins\n";
             p.iter().for_each(|p| s += &format!("pin={}\t{}\t{}\n", p.id, p.launch, p.name));
