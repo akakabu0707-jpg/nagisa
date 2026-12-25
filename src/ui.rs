@@ -600,7 +600,7 @@ impl Ui {
                 }
                 Card::Mixer => self.mixer(&mut c, m, mouse, (vol_x, low), wide),
                 Card::Calendar => self.calendar(&mut c, m, mouse, (clock_x, low), wide),
-                Card::Start => self.start(&mut c, m, mouse, (dock.x + dock.w / 2.0, tall - BAR - 10.0), wide),
+                Card::Start => self.start(&mut c, m, mouse, (dock.x + dock.w / 2.0, low), wide),
                 Card::Confirm(left) => {
                     let r = b(wide / 2.0 - 220.0, low - 118.0, 440.0, 118.0);
                     plate(&mut c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
@@ -854,7 +854,10 @@ impl Ui {
         c.fill(s, 14.0, FIELD);
         c.edge(s, 14.0, 1.6, MAIN.a(0.8));
         glass(c, (s.x + 22.0, s.mid().1), SOFT);
-        self.field = Some(b(s.x + 42.0, s.y + 11.0, s.w - 56.0, 24.0));
+        // 本物の入力欄は、上がりきってから重ねる。打った文字は、その前から受け取っている
+        if self.card_t.x > 0.985 {
+            self.field = Some(b(s.x + 42.0, s.y + 11.0, s.w - 56.0, 24.0));
+        }
 
         let foot = r.y + h - 50.0;
         c.fill(b(r.x + 18.0, foot, w - 36.0, 1.0), 0.0, WHITE.a(0.1));
