@@ -1,5 +1,5 @@
-//! なぎさの背景。真上から見た波打ち際を、計算だけで描く。
-//! 全部の画面を1枚の大きな海とみなすので、波が画面をまたいでつながる。
+//! なぎさの背景。薄いシートが何枚も重なって巻き上がる波を、立体として組み立てて描く。
+//! 全部の画面を1つの大きな景色とみなすので、波が画面をまたいでつながる。
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hour {
@@ -30,148 +30,325 @@ fn hash(x: i32, y: i32) -> f32 {
     h = (h ^ h >> 12).wrapping_mul(0x297a_2d39);
     (h ^ h >> 15) as f32 / u32::MAX as f32
 }
-fn noise(x: f32, y: f32) -> f32 {
-    let (i, j) = (x.floor(), y.floor());
-    let (u, v) = (x - i, y - j);
-    let (u, v) = (u * u * u * (u * (u * 6.0 - 15.0) + 10.0), v * v * v * (v * (v * 6.0 - 15.0) + 10.0));
-    let (i, j) = (i as i32, j as i32);
-    let (a, b, c, d) = (hash(i, j), hash(i + 1, j), hash(i, j + 1), hash(i + 1, j + 1));
-    a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
-}
-fn cloud(mut x: f32, mut y: f32, n: usize) -> f32 {
-    let (mut s, mut a, mut all) = (0.0, 0.5, 0.0);
-    for _ in 0..n {
-        s += noise(x, y) * a;
-        all += a;
-        a *= 0.5;
-        // 少し回しながら細かくする。格子の向きが目立たない
-        (x, y) = (x * 1.62 + y * 1.18 + 7.3, y * 1.62 - x * 1.18 + 3.1);
-    }
-    s / all
-}
-
-/// 泡どうしの境目までの近さ。0が境目。網目模様になる
-fn net(x: f32, y: f32) -> f32 {
-    let (i, j) = (x.floor() as i32, y.floor() as i32);
-    let (mut a, mut b) = (9.0f32, 9.0f32);
-    for v in j - 1..=j + 1 {
-        for u in i - 1..=i + 1 {
-            let (px, py) = (u as f32 + 0.12 + hash(u, v) * 0.76, v as f32 + 0.12 + hash(u + 57, v - 91) * 0.76);
-            let d = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
-            if d < a {
-                (a, b) = (d, a);
-            } else if d < b {
-                b = d;
-            }
-        }
-    }
-    b - a
-}
 
 struct Look {
+    top: C,
+    low: C,
+    lamp: C,
+    rim: C,
+    light: C,
+    body: C,
     deep: C,
-    sea: C,
-    shallow: C,
-    foam: C,
-    wet: C,
-    sand: C,
-    glow: C,
-    foam_a: f32,
+    /// 裏側の色
+    back: C,
+    /// 奥にいくほど溶け込む色
+    haze: C,
 }
 fn look(h: Hour) -> Look {
     match h {
-        Hour::Night => Look { deep: hex(0x04121b), sea: hex(0x0a2c39), shallow: hex(0x1f6673), foam: hex(0xb9dfe2), wet: hex(0x141f25), sand: hex(0x232b2e), glow: hex(0x4cc9d9), foam_a: 0.62 },
-        Hour::Dusk => Look { deep: hex(0x1c1f3f), sea: hex(0x4a3a63), shallow: hex(0xb8667a), foam: hex(0xffe3cf), wet: hex(0x4b3140), sand: hex(0x7a4c48), glow: hex(0xffb27a), foam_a: 0.72 },
-        Hour::Morning => Look { deep: hex(0x1d6f86), sea: hex(0x3a9fae), shallow: hex(0x8fd3cf), foam: hex(0xffffff), wet: hex(0xb79f83), sand: hex(0xdcc8a8), glow: hex(0xe9fff8), foam_a: 0.85 },
+        Hour::Night => Look { top: hex(0x060f18), low: hex(0x0d2230), lamp: hex(0x1d5464), rim: hex(0xa8f4f4), light: hex(0x46cddb), body: hex(0x0b7fa3), deep: hex(0x021528), back: hex(0x2557a8), haze: hex(0x0a1d2a) },
+        Hour::Dusk => Look { top: hex(0x231a44), low: hex(0x5a2f58), lamp: hex(0xd0717a), rim: hex(0xffe9cf), light: hex(0xffab7c), body: hex(0xe04a6c), deep: hex(0x2f0b45), back: hex(0x8447d0), haze: hex(0x3a2150) },
+        Hour::Morning => Look { top: hex(0x9dc3d1), low: hex(0xd6e6e6), lamp: hex(0xf6fbf7), rim: hex(0xf4ffff), light: hex(0x86ecea), body: hex(0x14a3bd), deep: hex(0x053a5e), back: hex(0x3f7be0), haze: hex(0xb9d5dc) },
     }
 }
 
-/// x と y は、メイン画面の高さを1とした場所。
-fn colour(l: &Look, x: f32, y: f32, aa: f32) -> C {
-    // 岸に近いほど大きい。0が波の先
-    let bend = 0.105 * (x * 1.15 + 0.6).sin() + 0.05 * (x * 2.7 + 2.0).sin() + 0.055 * (cloud(x * 1.5 + 3.0, 4.2, 3) - 0.5);
-    let slope = 0.20 * (x * 0.42 - 0.3).sin();
-    let shore = 0.80 + bend + slope * 0.5;
-    let d = y - shore;
-    let wx = cloud(x * 2.4, y * 2.4, 4) - 0.5;
-    let wy = cloud(x * 2.4 + 31.0, y * 2.4 + 17.0, 4) - 0.5;
+type P3 = [f32; 3];
+fn cross(a: P3, b: P3) -> P3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn dot(a: P3, b: P3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn unit(a: P3) -> P3 {
+    let l = dot(a, a).sqrt().max(1e-9);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
 
-    // 海。沖ほど深い
-    let far = (-d + wx * 0.10).max(0.0);
-    let mut c = mix(l.shallow, l.sea, step(0.0, 0.26, far));
-    c = mix(c, l.deep, step(0.16, 0.85, far));
-    // 水の中のゆらぎ
-    let silk = cloud(x * 3.2 + wx * 2.6, y * 7.5 + wy * 3.0, 4);
-    c = mix(c, l.glow, (silk - 0.5).max(0.0) * 0.32 * step(0.75, 0.05, far));
-    c = mix(c, l.deep, (0.5 - silk).max(0.0) * 0.55);
+/// 網の1点。画面での場所と奥行き、面の向き、縁からの深さ、となりのシートとのすき間
+#[derive(Clone, Copy)]
+struct Dot {
+    x: f32,
+    y: f32,
+    z: f32,
+    n: P3,
+    t: f32,
+    gap: f32,
+    hue: f32,
+}
+struct Sheet {
+    wide: usize,
+    dots: Vec<Dot>,
+}
 
-    // 砂。波が引いたところは濡れて暗い
-    let grain = cloud(x * 60.0, y * 60.0, 3) - 0.5;
-    let dune = cloud(x * 2.2 + 9.0, y * 5.0, 4) - 0.5;
-    let mut s = mix(l.wet, l.sand, step(0.03, 0.30, d + dune * 0.12));
-    s = mix(s, l.wet, (grain * 0.35 + dune * 0.35).clamp(0.0, 0.5));
-    let edge = d + wx * 0.05 + (cloud(x * 14.0, y * 14.0, 3) - 0.5) * 0.010;
-    // 先のほうの水は薄く、砂が透ける
-    let film = step(-0.13, 0.0, edge);
-    c = mix(c, mix(s, l.shallow, 0.38), film * 0.75);
-    // 波の先が落とす、細い影
-    s = mix(s, mix(l.wet, [0.0; 3], 0.45), step(0.030, 0.0, edge) * 0.6);
-    // 砂粒と、波の引いたあと
-    let speck = hash((x * 1440.0) as i32, (y * 1440.0) as i32 + 77);
-    s = mix(s, if speck > 0.5 { l.sand } else { l.wet }, ((speck - 0.5).abs() - 0.30).max(0.0) * 0.9);
-    let trace = d + (cloud(x * 2.0 + 77.0, 1.0, 3) - 0.5) * 0.16 - 0.085;
-    s = mix(s, l.foam, step(0.0035, 0.0, trace.abs()) * 0.10 * step(0.35, 0.6, cloud(x * 7.0, 9.0, 2)));
-    c = mix(c, s, step(-aa, aa, edge));
-
-    // 泡の線。先端がいちばんはっきりして、沖の線ほど細く薄い
-    let near = far < 0.62;
-    let (nx, ny) = if near { (x + (cloud(x * 9.0, y * 9.0, 3) - 0.5) * 0.050, y + (cloud(x * 9.0 + 5.0, y * 9.0 + 8.0, 3) - 0.5) * 0.050) } else { (0.0, 0.0) };
-    let (big, small) = if near { (net(nx * 21.0, ny * 30.0), net(nx * 47.0 + 3.0, ny * 60.0)) } else { (1.0, 1.0) };
-    let patch = cloud(x * 6.5 + 40.0, y * 9.0, 3);
-    for (k, (at, wide, a)) in [(0.0f32, 0.0085f32, 1.0f32), (0.072, 0.0075, 0.55), (0.165, 0.0065, 0.36), (0.30, 0.0055, 0.20), (0.47, 0.0045, 0.11)].into_iter().enumerate() {
-        let k = k as f32;
-        let wob = 0.030 * (x * (2.1 + k * 0.7) + k * 1.9).sin() + (cloud(x * 3.0 + k * 13.0, k * 5.0, 3) - 0.5) * 0.085;
-        let e = edge + at + if k > 0.0 { wob } else { 0.0 };
-        // 線は途切れたり、太くなったりする
-        let t = wide * (0.35 + 1.5 * cloud(x * 5.0 + k * 7.0, k * 3.0, 3));
-        let line = step(t + aa, t * 0.25, e.abs());
-        let broken = step(0.30, 0.56, cloud(x * 4.0 + k * 21.0, y * 4.0, 2) + 0.16);
-        // 線の沖側に残る、網目の泡。離れるほど網が細くなって、ちぎれて消える
-        let reach = 0.030 + 0.075 * step(0.32, 0.68, cloud(x * 3.6 + k * 11.0, k * 7.0, 3));
-        let gone = (-e / reach).clamp(0.0, 1.0);
-        let behind = if e < 0.0 { (1.0 - gone).powf(1.3) } else { 0.0 };
-        let thin = 0.30 * (1.0 - gone) + 0.02;
-        let web = step(thin, thin * 0.25, big).max(0.55 * step(thin * 0.9, 0.0, small));
-        let f = (line * broken).max(web * behind * step(0.30, 0.55, patch + 0.25 * (1.0 - gone)) * 0.72);
-        c = mix(c, l.foam, f * a * l.foam_a);
+/// 進む向きを少しずつ曲げながら線を引く。角度は度、上向きが正。
+fn draw(start: (f32, f32), turns: &[(f32, f32)], end: f32) -> Vec<(f32, f32)> {
+    // turns: (道のり, その地点での向き)
+    let n = 1100;
+    let (mut x, mut y) = start;
+    let mut v = vec![];
+    for i in 0..=n {
+        let s = end * i as f32 / n as f32;
+        let k = turns.iter().position(|t| t.0 > s).unwrap_or(turns.len()).clamp(1, turns.len() - 1);
+        let (a, b) = (turns[k - 1], turns[k]);
+        let at = |i: usize| turns[i.min(turns.len() - 1)];
+        let (p, q) = (at(k.saturating_sub(2)), at(k + 1));
+        // 点と点の間を、なめらかな曲線でつなぐ
+        let h = (b.0 - a.0).max(1e-5);
+        let u = ((s - a.0) / h).clamp(0.0, 1.0);
+        let m0 = if a.0 > p.0 { (b.1 - p.1) / (b.0 - p.0) * h } else { 0.0 };
+        let m1 = if q.0 > b.0 { (q.1 - a.1) / (q.0 - a.0) * h } else { b.1 - a.1 };
+        let (u2, u3) = (u * u, u * u * u);
+        let d = (2.0 * u3 - 3.0 * u2 + 1.0) * a.1 + (u3 - 2.0 * u2 + u) * m0 + (-2.0 * u3 + 3.0 * u2) * b.1 + (u3 - u2) * m1;
+        v.push((x, y));
+        let r = d.to_radians();
+        x += r.cos() * end / n as f32;
+        y -= r.sin() * end / n as f32;
     }
-    c
+    v
+}
+
+const EYE: (f32, f32) = (0.95, 0.30);
+
+/// 親の線を、内側へ平行にずらしながら重ねた束。
+struct Bundle {
+    line: Vec<(f32, f32)>,
+    count: usize,
+    /// シートの間隔と、奥行きの長さ
+    pitch: f32,
+    long: f32,
+    near: f32,
+    lean: (f32, f32),
+    /// 場所ごとの間隔の倍率（道のりの割合、倍率）
+    fan: Vec<(f32, f32)>,
+    /// 内側のシートほど、先を短くする割合
+    short: f32,
+    /// 根元の後ろへ回り込み始めるところ
+    tuck: f32,
+    /// 色を裏の色へ寄せる量（始まり、終わり）
+    hue: (f32, f32),
+}
+fn between(v: &[(f32, f32)], x: f32) -> f32 {
+    let k = v.iter().position(|p| p.0 > x).unwrap_or(v.len()).clamp(1, v.len() - 1);
+    let (a, b) = (v[k - 1], v[k]);
+    a.1 + (b.1 - a.1) * step(a.0, b.0, x)
+}
+impl Bundle {
+    fn build(&self) -> Vec<Sheet> {
+        let l = &self.line;
+        let n = l.len();
+        let deep = 30;
+        let run: Vec<P3> = (0..n).map(|k| {
+            let (a, b) = (l[k.saturating_sub(1)], l[(k + 1).min(n - 1)]);
+            unit([b.0 - a.0, b.1 - a.1, 0.0])
+        }).collect();
+        (0..self.count).map(|i| {
+            let u = i as f32 / (self.count - 1).max(1) as f32;
+            let end = ((1.0 - self.short * u.powf(1.2) ) * n as f32) as usize;
+            // 端の少し手前から、間隔がすぼまる
+            let mut dots = Vec::with_capacity(end * (deep + 1));
+            for k in 0..end.min(n) {
+                let s = k as f32 / n as f32;
+                let wide = self.pitch * between(&self.fan, s);
+                // 間隔は1枚ごとに少し違う
+                let row = |i: f32| wide * (i + 0.22 * (i * 2.4 + s * 5.0).sin());
+                // 先は、外側のシートに寄り添いながら細くなって終わる
+                let tip = if self.tuck < 1.0 { step(0.985, 1.0, k as f32 / end as f32) } else { 0.0 };
+                let off = row(i as f32) + (row((i as f32 - 1.0).max(0.0)) - row(i as f32)) * tip;
+                // 巻き終わりは、根元の後ろへ回り込む
+                let away = if self.tuck < 1.0 { 0.24 * step(self.tuck, 1.0, s) } else { 0.0 };
+                // 進む向きの右手側（巻くときの内側）
+                let edge = (l[k].0 - run[k][1] * off, l[k].1 + run[k][0] * off);
+                let sway = (s * 9.0 + u * 1.3).sin();
+                // 奥へは、いつも巻きの外側へ広がりながら伸びる。となりのシートとの間にすき間ができない
+                let open = 0.27 + 0.10 * sway;
+                let into = [self.lean.0 + open * run[k][1], self.lean.1 - open * run[k][0], 1.0];
+                let long = self.long * (0.75 + 0.25 * (s * 8.0 + 0.6).sin());
+                for j in 0..=deep {
+                    let t = (j as f32 / deep as f32).powf(1.6);
+                    let bend = 0.22 * t * t;
+                    let q = [edge.0 + (into[0] + bend * run[k][1] * 0.6) * t * long, edge.1 + (into[1] + bend * 0.4) * t * long, self.near + away + t * long];
+                    let into2 = [into[0] + 1.8 * bend * run[k][1], into[1] + 1.2 * bend, 1.0];
+                    let f = 1.9 / (1.9 + q[2]);
+                    dots.push(Dot { x: EYE.0 + (q[0] - EYE.0) * f, y: EYE.1 + (q[1] - EYE.1) * f, z: q[2], n: unit(cross(run[k], into2)), t: t * long, gap: if i == 0 { wide * 2.6 } else { wide }, hue: self.hue.0 + (self.hue.1 - self.hue.0) * s + 0.10 * (u - 0.5) });
+                }
+            }
+            Sheet { wide: deep + 1, dots }
+        }).collect()
+    }
+}
+/// 線の、いちばん先が (x, y) に来るように動かす
+fn place(mut v: Vec<(f32, f32)>, from: usize, to: (f32, f32)) -> Vec<(f32, f32)> {
+    // 先のほうの輪の、真ん中
+    let part = &v[v.len() * from / 100..];
+    let (sx, sy) = part.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+    let (dx, dy) = (to.0 - sx / part.len() as f32, to.1 - sy / part.len() as f32);
+    v.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+    v
+}
+
+fn scene() -> Vec<Sheet> {
+    let mut v = vec![];
+    // 主役。左の遠くから来て、メイン画面で大きく巻く波
+    let r = 0.36;
+    let arc = |deg: f32, r: f32| deg.to_radians() * r;
+    let climb = 3.9;
+    let mut turns = vec![(0.0, 4.0), (0.8, -8.0), (1.6, 9.0), (2.4, -9.0), (3.1, 1.0), (climb, 62.0)];
+    let (mut at, mut deg, mut rr) = (climb + 0.10, 66.0f32, r);
+    turns.push((at, deg));
+    while deg > -372.0 {
+        at += arc(24.0, rr);
+        deg -= 24.0;
+        rr *= 0.955;
+        turns.push((at, deg));
+    }
+    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, at), 72, (1.02, 0.41)), count: 11, pitch: 0.030, long: 0.46, near: 0.0, lean: (0.05, -0.05), fan: vec![(0.0, 1.5), (0.30, 1.1), (0.45, 1.6), (0.57, 0.95), (0.68, 0.80), (0.80, 0.70), (0.90, 0.62), (1.0, 0.58)], short: 0.0, tuck: 0.76, hue: (0.55, -0.05) }.build());
+    // 少し奥の、小さめの波
+    let r2 = 0.24;
+    let mut turns = vec![(0.0, 2.0), (1.0, -4.0), (2.0, 5.0), (3.2, -3.0), (4.2, 3.0), (4.9, 15.0), (5.5, -2.0), (6.05, 58.0)];
+    let (mut at, mut deg, mut rr) = (6.14, 62.0f32, r2);
+    turns.push((at, deg));
+    while deg > -250.0 {
+        at += arc(24.0, rr);
+        deg -= 24.0;
+        rr *= 0.955;
+        turns.push((at, deg));
+    }
+    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, at), 78, (2.55, 0.52)), count: 10, pitch: 0.021, long: 0.62, near: 0.45, lean: (0.03, -0.05), fan: vec![(0.0, 1.6), (0.62, 1.9), (0.80, 1.35), (0.88, 0.95), (0.95, 0.78), (1.0, 0.45)], short: 0.040, tuck: 0.92, hue: (-0.6, 0.80) }.build());
+    // 手前を横切る、ゆるいうねり
+    v.extend(Bundle { line: draw((-3.4, 1.12), &[(0.0, 3.0), (0.9, -6.0), (1.7, 6.0), (2.6, -4.0), (3.4, 3.0), (4.2, 13.0), (5.1, 18.0), (5.9, 7.0), (6.6, -13.0), (7.4, 3.0), (8.2, 8.0), (9.0, -5.0)], 9.0), count: 9, pitch: 0.036, long: 0.55, near: -0.28, lean: (0.03, -0.02), fan: vec![(0.0, 1.0), (0.2, 1.5), (0.38, 0.8), (0.55, 1.5), (0.72, 0.9), (0.88, 1.5), (1.0, 1.0)], short: 0.0, tuck: 1.0, hue: (0.9, 0.35) }.build());
+    v
+}
+
+fn back(l: &Look, x: f32, y: f32) -> C {
+    let c = mix(l.top, l.low, step(-0.1, 1.15, y));
+    let r = ((x - 0.75).powi(2) * 0.42 + (y - 0.38).powi(2)).sqrt();
+    mix(c, l.lamp, (1.0 - r / 0.95).max(0.0).powi(2) * 0.85)
+}
+
+/// 面の1点の色
+fn shade(l: &Look, n: P3, t: f32, gap: f32, z: f32, hue: f32) -> C {
+    // こちらを向いている面が、表か裏か
+    let front = n[2] < 0.0;
+    let n = if front { n } else { [-n[0], -n[1], -n[2]] };
+    let sun = unit([-0.46, -0.74, -0.52]);
+    let fill = unit([0.75, 0.25, -0.60]);
+    let day = dot(n, sun).max(0.0);
+    let day2 = dot(n, fill).max(0.0);
+    let (light, body) = (mix(l.light, l.back, hue * 0.55), mix(l.body, l.back, hue));
+    // 下を向いた面は、少しずつ裏の色へ
+    let under = step(-0.55, 0.65, n[1]);
+    let (light, body) = (mix(light, l.back, 0.45 * under), mix(body, l.back, 0.62 * under));
+    // せまいすき間の奥には、光が届かない
+    let open = 1.0 / (1.0 + (t / (gap * 2.3 + 0.004)).powf(1.5));
+    let v = (0.12 + 0.88 * day + 0.30 * day2) * (0.07 + 0.93 * open);
+    let mut c = mix(l.deep, body, step(0.02, 0.46, v));
+    c = mix(c, light, step(0.38, 1.02, v));
+    // つや
+    let half = unit([sun[0], sun[1], sun[2] - 1.0]);
+    let gloss = dot(n, half).max(0.0).powf(26.0);
+    c = mix(c, l.rim, gloss * 0.55 * open);
+    // すれすれに見える面は明るい
+    let skim = (1.0 - n[2].abs()).powi(4);
+    c = mix(c, light, skim * 0.40 * open);
+    // 薄いシートの縁に、光が通る
+    c = mix(c, light, (-t / 0.011).exp() * 0.40);
+    c = mix(c, l.rim, step(0.0040, 0.0014, t) * (0.62 + 0.38 * day));
+    mix(c, l.haze, ((z - 0.25) * 0.55).clamp(0.0, 0.5))
 }
 
 /// 画面1枚分のRGB。`at` は画面全体の中での左上、`tall` はメイン画面の高さ（どちらもピクセル）。
 pub fn paint(h: Hour, at: (i32, i32), size: (u32, u32), tall: f32) -> Vec<u8> {
     let l = look(h);
+    let sheets = scene();
     let (w, ht) = (size.0 as usize, size.1 as usize);
     let mut out = vec![0u8; w * ht * 3];
-    // パソコンが重くならないように、使うのは半分まで
-    let n = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8));
-    let rows = ht.div_ceil(n).max(1);
+    // 縦横2倍の細かさで描いてから縮める。メモリを使いすぎないように、横長に切り分けて順番に
+    const SS: usize = 2;
+    let rows = 120;
+    let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6));
+    let jobs = std::sync::Mutex::new(out.chunks_mut(rows * w * 3).enumerate().collect::<Vec<_>>());
     std::thread::scope(|s| {
-        for (k, part) in out.chunks_mut(rows * w * 3).enumerate() {
-            let l = &l;
-            s.spawn(move || {
-                for (i, px) in part.chunks_exact_mut(3).enumerate() {
-                    let (px_x, px_y) = (i % w, i / w + k * rows);
-                    let (x, y) = ((at.0 + px_x as i32) as f32 / tall, (at.1 + px_y as i32) as f32 / tall);
-                    let c = colour(l, x, y, 1.0 / tall);
-                    // 暗い色の境目がしま模様にならないように、ごく細かい粒を混ぜる
-                    let g = hash(px_x as i32 * 3 + at.0, px_y as i32 * 7 + 11) + hash(px_x as i32 * 5 + 1, px_y as i32) - 1.0;
-                    for j in 0..3 {
-                        px[j] = (c[j].clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + g * 1.3 + 0.5).clamp(0.0, 255.0) as u8;
+        for _ in 0..threads {
+            s.spawn(|| {
+                let (tw, th) = (w * SS, rows * SS);
+                let mut depth = vec![f32::MAX; tw * th];
+                let mut paint = vec![[0.0f32; 3]; tw * th];
+                loop {
+                    let Some((k, part)) = jobs.lock().ok().and_then(|mut j| j.pop()) else { return };
+                    let top = k * rows;
+                    let scale = tall * SS as f32;
+                    let (ox, oy) = (at.0 as f32 * SS as f32, (at.1 as f32 + top as f32) * SS as f32);
+                    depth.fill(f32::MAX);
+                    for (i, p) in paint.iter_mut().enumerate() {
+                        *p = back(&l, ((i % tw) as f32 + 0.5 + ox) / scale, ((i / tw) as f32 + 0.5 + oy) / scale);
+                    }
+                    for sh in &sheets {
+                        let d = &sh.dots;
+                        let lines = d.len() / sh.wide;
+                        for a in 0..lines - 1 {
+                            for b in 0..sh.wide - 1 {
+                                let q = [a * sh.wide + b, a * sh.wide + b + 1, (a + 1) * sh.wide + b, (a + 1) * sh.wide + b + 1];
+                                for t in [[q[0], q[1], q[2]], [q[1], q[3], q[2]]] {
+                                    tri(&l, t.map(|i| &d[i]), (ox, oy, scale), (tw, th), &mut depth, &mut paint);
+                                }
+                            }
+                        }
+                    }
+                    for (i, px) in part.chunks_exact_mut(3).enumerate() {
+                        let (x, y) = (i % w, i / w);
+                        let mut c = [0.0f32; 3];
+                        for yy in 0..SS {
+                            for xx in 0..SS {
+                                let p = paint[(y * SS + yy) * tw + x * SS + xx];
+                                (0..3).for_each(|j| c[j] += p[j] / (SS * SS) as f32);
+                            }
+                        }
+                        // 暗い色の境目がしま模様にならないように、ごく細かい粒を混ぜる
+                        let (gx, gy) = (x as i32 + at.0, (y + top) as i32 + at.1);
+                        let g = hash(gx * 3, gy * 7 + 11) + hash(gx * 5 + 1, gy) - 1.0;
+                        for j in 0..3 {
+                            px[j] = (c[j].clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + g * 1.2 + 0.5).clamp(0.0, 255.0) as u8;
+                        }
                     }
                 }
             });
         }
     });
     out
+}
+
+fn tri(l: &Look, p: [&Dot; 3], (ox, oy, s): (f32, f32, f32), (tw, th): (usize, usize), depth: &mut [f32], paint: &mut [C]) {
+    let q = p.map(|d| (d.x * s - ox, d.y * s - oy));
+    let (y0, y1) = (q.iter().map(|q| q.1).fold(f32::MAX, f32::min), q.iter().map(|q| q.1).fold(f32::MIN, f32::max));
+    if y1 < 0.0 || y0 >= th as f32 {
+        return;
+    }
+    let (x0, x1) = (q.iter().map(|q| q.0).fold(f32::MAX, f32::min), q.iter().map(|q| q.0).fold(f32::MIN, f32::max));
+    if x1 < 0.0 || x0 >= tw as f32 {
+        return;
+    }
+    let area = (q[1].0 - q[0].0) * (q[2].1 - q[0].1) - (q[1].1 - q[0].1) * (q[2].0 - q[0].0);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let inv = 1.0 / area;
+    for y in y0.floor().max(0.0) as usize..=(y1.ceil() as usize).min(th - 1) {
+        for x in x0.floor().max(0.0) as usize..=(x1.ceil() as usize).min(tw - 1) {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let a = ((q[1].0 - px) * (q[2].1 - py) - (q[1].1 - py) * (q[2].0 - px)) * inv;
+            let b = ((q[2].0 - px) * (q[0].1 - py) - (q[2].1 - py) * (q[0].0 - px)) * inv;
+            let c = 1.0 - a - b;
+            if a < -1e-4 || b < -1e-4 || c < -1e-4 {
+                continue;
+            }
+            let m = |f: fn(&Dot) -> f32| f(p[0]) * a + f(p[1]) * b + f(p[2]) * c;
+            let z = m(|d| d.z);
+            let i = y * tw + x;
+            if z < depth[i] {
+                depth[i] = z;
+                let n = unit([m(|d| d.n[0]), m(|d| d.n[1]), m(|d| d.n[2])]);
+                paint[i] = shade(l, n, m(|d| d.t).max(0.0), m(|d| d.gap).max(1e-4), z, m(|d| d.hue).clamp(0.0, 1.0));
+            }
+        }
+    }
 }
