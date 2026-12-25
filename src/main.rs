@@ -2,8 +2,12 @@
 //! なぎさ：必ず元に戻せる、Windows 11用のタスクバー。
 mod cal;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod keep;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod mix;
 mod paint;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod sea;
 mod ui;
 #[cfg(windows)]
 mod win;
@@ -16,6 +20,17 @@ fn main() {
 /// Windows以外では、見た目を絵に書き出すだけ。
 #[cfg(not(windows))]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("sea") {
+        for (h, n, _) in sea::Hour::ALL {
+            let t = std::time::Instant::now();
+            for (k, (at, size)) in [((0, 0), (2560, 1440)), ((-1920, 200), (1920, 1080)), ((2560, 100), (1920, 1080))].into_iter().enumerate() {
+                let v = sea::paint(h, at, size, 1440.0);
+                image::RgbImage::from_raw(size.0, size.1, v).unwrap().save(format!("/tmp/sea-{n}-{k}.png")).unwrap();
+            }
+            println!("{n}: {:?}", t.elapsed());
+        }
+        return;
+    }
     use std::rc::Rc;
     use ui::*;
     let mut text = paint::Type::new([&["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc#0"], &["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc#0"]]);

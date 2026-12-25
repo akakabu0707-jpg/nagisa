@@ -45,6 +45,8 @@ pub struct Conf {
     /// 音の出口の並び。上から順に
     pub outs: Vec<String>,
     pub wishes: Vec<crate::mix::Wish>,
+    /// アイコンの番をしない
+    pub noicons: bool,
 }
 impl Conf {
     pub fn load() -> Conf {
@@ -52,6 +54,8 @@ impl Conf {
         for l in std::fs::read_to_string(dir().join("config.txt")).unwrap_or_default().lines() {
             if let Some(v) = l.strip_prefix("confirmed=") {
                 c.confirmed = v.into();
+            } else if l == "noicons=1" {
+                c.noicons = true;
             } else if l == "winkey=1" {
                 c.winkey = true;
             } else if let Some(v) = l.strip_prefix("wish=") {
@@ -79,6 +83,9 @@ impl Conf {
     }
     pub fn save(&self) {
         let mut s = format!("confirmed={}\n", self.confirmed);
+        if self.noicons {
+            s += "noicons=1\n";
+        }
         if self.winkey {
             s += "winkey=1\n";
         }

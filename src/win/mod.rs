@@ -1,6 +1,7 @@
 //! 窓を出して、出来事を受け取り、絵を画面に送る。
 mod apps;
 mod conf;
+mod desk;
 mod feeds;
 mod safe;
 mod sound;
@@ -55,6 +56,8 @@ enum Ev {
     Tick,
     /// 速いほうの見回り
     Peep,
+    /// 画面のつながりが変わった、スリープから戻った
+    Stir,
     Screen,
     Explorer,
     Shell,
@@ -146,7 +149,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 push(Ev::Tick);
             }
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => push(Ev::Screen),
+            WM_DISPLAYCHANGE => {
+                push(Ev::Stir);
+                push(Ev::Screen);
+            }
+            WM_POWERBROADCAST => {
+                push(Ev::Stir);
+                return LRESULT(1);
+            }
+            WM_SETTINGCHANGE | WM_DPICHANGED => push(Ev::Screen),
             WM_CLOSE => push(Ev::Quit),
             winkey::PRESSED => push(Ev::WinKey),
             WM_QUERYENDSESSION => return LRESULT(1),
@@ -280,6 +291,7 @@ struct Bar {
     todo: Sender<Do>,
     turn: Sender<Turn>,
     want: Sender<String>,
+    desk: Sender<desk::Ask>,
     news: Receiver<News>,
     /// 見張り役の返事を待っている
     arming: Option<(Instant, u64)>,
@@ -1068,6 +1080,11 @@ impl Bar {
                     }
                     self.all_dirty();
                 }
+                News::Say(a, b) => {
+                    if self.confirm.is_none() {
+                        self.notice(&a, &b);
+                    }
+                }
                 News::Icon(id, i) => {
                     if let (Some(a), Some(x)) = (i.and_then(|r| r.art()), self.model.items.iter_mut().find(|x| x.id == id)) {
                         x.icon = Some(Rc::new(a));
@@ -1236,6 +1253,30 @@ impl Bar {
             (n > 0).then(|| n as usize - 1)
         }
     }
+    fn desktop(&mut self, at: usize) {
+        let line = || (String::new(), false, true);
+        let mut v = vec![
+            ("アイコンの並びを自動で守る".to_string(), !self.conf.noicons, true),
+            ("今の並びを覚える".into(), false, true),
+            ("覚えた並びに戻す".into(), false, true),
+            line(),
+        ];
+        v.extend(crate::sea::Hour::ALL.iter().map(|h| (format!("背景をなぎさにする（{}）", h.2), false, true)));
+        v.push(("元の背景に戻す".into(), false, desk::painted()));
+        let ask = match self.menu(at, &v) {
+            Some(0) => {
+                self.conf.noicons = !self.conf.noicons;
+                self.conf.save();
+                desk::Ask::Watch(!self.conf.noicons)
+            }
+            Some(1) => desk::Ask::Remember,
+            Some(2) => desk::Ask::PutBack,
+            Some(k @ 4..=6) => desk::Ask::Paint(crate::sea::Hour::ALL[k - 4].0),
+            Some(7) => desk::Ask::Unpaint,
+            _ => return,
+        };
+        let _ = self.desk.send(ask);
+    }
     fn right(&mut self, at: usize, h: Hit) {
         if self.confirm.is_some() {
             return;
@@ -1282,6 +1323,8 @@ impl Bar {
             ("タスクマネージャー".into(), false, true),
             ("Windowsの設定".into(), false, true),
             line(),
+            ("デスクトップ（アイコンの並び・背景）…".into(), false, true),
+            line(),
             ("安全テスト：わざとクラッシュさせる".into(), false, true),
             ("安全テスト：わざとフリーズさせる".into(), false, true),
             ("記録を開く".into(), false, true),
@@ -1300,26 +1343,27 @@ impl Bar {
             }
             Some(4) => apps::open("taskmgr.exe"),
             Some(5) => apps::open("ms-settings:"),
-            Some(7) => {
+            Some(9) => {
                 conf::log("安全テスト：クラッシュ");
                 unsafe {
                     let _ = TerminateProcess(GetCurrentProcess(), 0xdead);
                 }
             }
-            Some(8) => {
+            Some(10) => {
                 conf::log("安全テスト：フリーズ");
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
-            Some(9) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
-            Some(10) => {
+            Some(11) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
+            Some(12) => {
                 if let Some(u) = updater() {
                     conf::log("アップデートを始めます");
                     apps::open(&u.to_string_lossy());
                 }
             }
-            Some(12) => self.quit = true,
+            Some(14) => self.quit = true,
+            Some(7) => self.desktop(at),
             _ => {}
         }
     }
@@ -1466,7 +1510,13 @@ impl Bar {
                 }
             }
             Ev::Screen => self.place(),
-            Ev::Explorer => conf::log("エクスプローラーが起動し直しました"),
+            Ev::Explorer => {
+                conf::log("エクスプローラーが起動し直しました");
+                let _ = self.desk.send(desk::Ask::Stir);
+            }
+            Ev::Stir => {
+                let _ = self.desk.send(desk::Ask::Stir);
+            }
             Ev::Shell => {
                 let _ = self.ask.send(Ask::Look);
                 self.full();
@@ -1706,7 +1756,9 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         sound::thread(conf.wishes.clone(), r, tell(tx.clone()));
         let (want, r) = channel();
         feeds::items_thread(r, tell(tx.clone()));
-        feeds::load_thread(tell(tx));
+        feeds::load_thread(tell(tx.clone()));
+        let (desk, r) = channel();
+        desk::thread(!conf.noicons, r, tell(tx));
 
         if conf.pins.is_none() {
             conf.pins = Some(apps::import());
@@ -1741,6 +1793,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             todo,
             turn,
             want,
+            desk,
             host,
             edit,
             font: HFONT::default(),

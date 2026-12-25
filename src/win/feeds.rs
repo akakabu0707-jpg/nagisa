@@ -32,6 +32,8 @@ pub enum News {
     /// 入っているアプリの一覧（id、名前）
     Items(Vec<(String, String)>),
     Icon(String, Option<Raw>),
+    /// お知らせのカード
+    Say(String, String),
     Media(Option<Playing>),
 }
 pub enum Ask {
