@@ -1,0 +1,218 @@
+//! 安全装置。タスクバーに触るコードは、すべてこのファイルにある。
+//!
+//! 約束:
+//! - タスクバーにするのは「窓を一時的に隠す」ことだけ。Windowsの設定やレジストリは変えない。
+//!   だから何が起きても、サインアウトか再起動をすれば必ず元に戻る。
+//! - 隠すのは、見張り役が生きていると確かめられている間だけ。
+//! - 見張り役は別のプロセスで、本体が終わる・固まる・消えるのどれでも、タスクバーを戻す。
+use super::conf;
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// 本体と見張り役が両方から見るメモ。
+#[repr(C)]
+pub struct Shared {
+    /// 本体のプロセス番号
+    pub main: AtomicU32,
+    /// 本体の画面が動くたびに増える
+    pub main_beat: AtomicU64,
+    pub guard: AtomicU32,
+    pub guard_beat: AtomicU64,
+    /// 1の間だけ、本体はタスクバーを隠してよい。見張り役が0にしたら、もう隠せない
+    pub may_hide: AtomicU32,
+    /// 普通に終わった印
+    pub clean: AtomicU32,
+}
+
+pub fn shared() -> Option<&'static Shared> {
+    static ONE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| unsafe {
+        let h = CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, size_of::<Shared>() as u32, w!("Local\\NagisaShared1")).ok()?;
+        let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<Shared>());
+        (!p.Value.is_null()).then_some(p.Value as usize)
+    })
+    .map(|p| unsafe { &*(p as *const Shared) })
+}
+
+/// メイン画面のタスクバー
+pub fn taskbar() -> Option<HWND> {
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
+}
+/// 全部の画面のタスクバー。メイン画面のものが最初
+pub fn taskbars() -> Vec<HWND> {
+    let mut v: Vec<HWND> = taskbar().into_iter().collect();
+    let mut last = None;
+    // 数え続けて終わらなくなることがないように、上限を付ける
+    for _ in 0..16 {
+        match unsafe { FindWindowExW(None, last, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()) } {
+            Ok(h) if !h.is_invalid() => {
+                v.push(h);
+                last = Some(h);
+            }
+            _ => break,
+        }
+    }
+    v
+}
+/// メインのタスクバーがあって、全部見えている
+pub fn visible() -> bool {
+    taskbar().is_some() && taskbars().iter().all(|h| unsafe { IsWindowVisible(*h).as_bool() })
+}
+pub fn any_visible() -> bool {
+    taskbars().iter().any(|h| unsafe { IsWindowVisible(*h).as_bool() })
+}
+/// 返事を待たないので、エクスプローラーが固まっていてもこちらは固まらない。
+pub fn show() {
+    for h in taskbars() {
+        unsafe {
+            let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+/// 隠してよい条件がそろっているときだけ隠す。
+pub fn hide() -> bool {
+    let ok = shared().is_some_and(|s| s.may_hide.load(SeqCst) == 1);
+    if ok {
+        for h in taskbars() {
+            unsafe {
+                let _ = ShowWindowAsync(h, SW_HIDE);
+            }
+        }
+        // 隠した瞬間に見張り役が禁止へ切り替えていたら、すぐ戻す
+        if shared().is_some_and(|s| s.may_hide.load(SeqCst) != 1) {
+            show();
+            return false;
+        }
+    }
+    ok
+}
+
+/// 確実に見えるようになるまで戻し続ける。エクスプローラーがなければ起こす。
+pub fn restore_surely(most: Duration) -> bool {
+    let t = Instant::now();
+    let (mut woke, mut good) = (false, 0);
+    while t.elapsed() < most {
+        show();
+        std::thread::sleep(Duration::from_millis(250));
+        good = if visible() { good + 1 } else { 0 };
+        if good >= 4 {
+            return true;
+        }
+        if !woke && taskbar().is_none() && t.elapsed() > Duration::from_secs(12) {
+            woke = true;
+            conf::log("エクスプローラーが見つからないので起動します");
+            let win = std::env::var("SystemRoot").unwrap_or("C:\\Windows".into());
+            let _ = std::process::Command::new(format!("{win}\\explorer.exe")).spawn();
+        }
+    }
+    false
+}
+
+fn exe() -> std::path::PathBuf {
+    std::env::current_exe().unwrap_or_default()
+}
+/// 見張り役を起こす。間に一瞬だけ動くプロセスを挟むので、
+/// タスクマネージャーで「プロセスツリーの終了」をされても見張り役は残る。
+pub fn start_guard() {
+    let me = std::process::id().to_string();
+    let _ = std::process::Command::new(exe()).args(["--start-guard", &me]).creation_flags(CREATE_NO_WINDOW.0).spawn();
+}
+/// この本体の見張り役が、もういるか
+pub fn guard_lives() -> bool {
+    let Some(p) = shared().map(|s| s.guard.load(SeqCst)).filter(|p| *p != 0) else { return false };
+    unsafe {
+        OpenProcess(PROCESS_SYNCHRONIZE, false, p).is_ok_and(|h| {
+            let live = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            let _ = CloseHandle(h);
+            live
+        })
+    }
+}
+pub fn start_guard_step(main: &str) {
+    let _ = std::process::Command::new(exe()).args(["--guard", main]).creation_flags(CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0).spawn();
+}
+
+/// 相手の印が増え続けているかを、自分の時計で見る。スリープから戻った直後でも慌てない。
+#[derive(Clone, Copy)]
+pub struct Pulse {
+    last: u64,
+    still: u32,
+}
+impl Pulse {
+    pub fn new() -> Pulse {
+        Pulse { last: 0, still: 0 }
+    }
+    /// 印が変わらなかった回数
+    pub fn look(&mut self, beat: u64) -> u32 {
+        self.still = if beat != self.last { 0 } else { self.still.saturating_add(1) };
+        self.last = beat;
+        self.still
+    }
+}
+
+pub const HANG: u32 = 6;
+
+/// 見張り役の仕事。
+pub fn guard(main: u32) {
+    let Some(s) = shared() else { return };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, main) else {
+            // もういない。念のため戻しておく
+            restore_surely(Duration::from_secs(20));
+            return;
+        };
+        s.guard.store(std::process::id(), SeqCst);
+        // 画面が真っ暗でも手探りで押せる、最後の手段
+        let key = RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_HOME.0 as u32).is_ok();
+        conf::log(&format!("見張り開始（非常用キー: {key}）"));
+        let mut pulse = Pulse::new();
+        let mut why = "";
+        while why.is_empty() {
+            s.guard_beat.fetch_add(1, SeqCst);
+            let r = MsgWaitForMultipleObjects(Some(&[h]), false, 1000, QS_ALLINPUT);
+            if r == WAIT_OBJECT_0 {
+                why = if s.clean.load(SeqCst) == main { "終了" } else { "クラッシュ" };
+                break;
+            }
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                if m.message == WM_HOTKEY {
+                    why = "非常用キー";
+                }
+            }
+            if r == WAIT_TIMEOUT && pulse.look(s.main_beat.load(SeqCst)) >= HANG {
+                why = "フリーズ";
+            }
+        }
+        // 先に「もう隠すな」と書いてから戻す
+        if s.main.load(SeqCst) == main || s.main.load(SeqCst) == 0 {
+            s.may_hide.store(0, SeqCst);
+        }
+        show();
+        if why == "フリーズ" || why == "非常用キー" {
+            let _ = TerminateProcess(h, 3);
+            WaitForSingleObject(h, 3000);
+            show();
+        }
+        if why == "非常用キー" {
+            conf::set_running(false);
+        }
+        // もう次の本体が動いているなら、あとはそちらの見張り役に任せる
+        if s.main.load(SeqCst) != main && s.main.load(SeqCst) != 0 {
+            return;
+        }
+        let ok = restore_surely(Duration::from_secs(120));
+        conf::log(&format!("{why} → タスクバーを戻しました（確認: {ok}）"));
+        s.main.compare_exchange(main, 0, SeqCst, SeqCst).ok();
+        if matches!(why, "クラッシュ" | "フリーズ") {
+            super::say(&format!("なぎさが{why}したので、元のタスクバーに戻しました。\nPCはこのまま普通に使えます。\n\n次になぎさを開くと、お試しモードで始まります。"));
+        }
+    }
+}
