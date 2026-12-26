@@ -1329,7 +1329,6 @@ impl Bar {
                     if done || v.len() >= self.behind.len() {
                         self.model.tray = v.iter().map(|t| ui::Behind {
                             it: ui::Item { id: t.key.clone(), name: t.name.clone(), icon: t.icon.as_ref().and_then(|r| r.art()).map(Rc::new) },
-                            tip: t.tip.clone(),
                         }).collect();
                         self.behind = v;
                     }
@@ -1588,7 +1587,6 @@ impl Bar {
             }
             Hit::TrayOpen => self.show_card(n, Card::Tray),
             Hit::Tray(k) => self.behind(&k, false),
-            Hit::TrayMenu(k) => self.behind(&k, true),
             Hit::Replace => self.replace(),
             Hit::Keep => {
                 self.conf.confirmed = Conf::stamp();
@@ -1670,7 +1668,7 @@ impl Bar {
         if self.confirm.is_some() {
             return;
         }
-        if let Hit::Tray(k) | Hit::TrayMenu(k) = &h {
+        if let Hit::Tray(k) = &h {
             return self.behind(k, true);
         }
         let line = || (String::new(), false, true);

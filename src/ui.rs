@@ -95,7 +95,6 @@ pub enum Card {
 #[derive(Clone)]
 pub struct Behind {
     pub it: Item,
-    pub tip: String,
 }
 pub struct Model {
     pub tray: Vec<Behind>,
@@ -206,9 +205,8 @@ pub enum Hit {
     Month(i32),
     Notices,
     SoundSettings,
-    /// 裏のアプリを開く、そのアプリのメニューを出す
+    /// 裏のアプリ。押すと開き、右クリックでそのアプリのメニュー
     Tray(String),
-    TrayMenu(String),
     TrayOpen,
 }
 
@@ -1196,55 +1194,42 @@ impl Ui {
         }
     }
     fn tray(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {
-        let w = 380.0;
-        let n = m.tray.len().max(1) as f32;
-        let room = (n * ROW).min(self.tall - BAR - 20.0 - 130.0).min(ROW * 9.0);
-        let h = room + 124.0;
+        // アイコンだけを並べる。多いときは横に広げて、スクロールなしで全部見せる
+        const CELL: f32 = 52.0;
+        let n = m.tray.len();
+        let cols = if n <= 20 { 5 } else { 8 };
+        let w = cols as f32 * CELL + 40.0;
+        let room = n.div_ceil(cols).max(1) as f32 * CELL;
+        let h = room + 126.0;
         let r = b((at.0 - w / 2.0).clamp(10.0, wide - w - 10.0), at.1 - h, w, h);
         plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
         self.hits.push((r, Hit::Bar));
+        self.roll_most = 0.0;
         c.write("裏で動いているアプリ", r.x + 20.0, r.y + 25.0, 15.0, true, TEXT);
-        c.write("「メニュー」か右クリックで、終了などを選べます", r.x + 20.0, r.y + 47.0, 11.5, false, SOFT);
         let top = r.y + 64.0;
-        let end = top + room;
-        self.room = room;
-        self.roll_most = (m.tray.len() as f32 * ROW - room).max(0.0);
-        if m.tray.is_empty() {
+        let mut on = None;
+        for (i, t) in m.tray.iter().enumerate() {
+            let z = b(r.x + 20.0 + (i % cols) as f32 * CELL, top + (i / cols) as f32 * CELL, CELL, CELL);
+            let over = mouse.is_some_and(|p| z.has(p));
+            if over {
+                on = Some(t);
+                c.fill(z.grow(-3.0), 12.0, WHITE.a(0.1));
+            }
+            self.face(c, &t.it, b(z.mid().0 - 14.0, z.mid().1 - 14.0, 28.0, 28.0));
+            self.hits.push((z, Hit::Tray(t.it.id.clone())));
+        }
+        if n == 0 {
             let s = if m.tray_wait { "調べています…" } else { "見つかりませんでした" };
             let tw = c.text.width(s, 13.0 * c.s, false) / c.s;
             c.write(s, r.mid().0 - tw / 2.0, top + room / 2.0, 13.0, false, SOFT);
         }
-        let whole = c.alpha;
-        for (i, t) in m.tray.iter().enumerate() {
-            let y = top + i as f32 * ROW - self.roll.x;
-            let a = (((y + ROW).min(end) - y.max(top)) / ROW).clamp(0.0, 1.0).powi(2);
-            if a < 0.02 {
-                continue;
-            }
-            c.alpha = whole * a;
-            let z = b(r.x + 12.0, y, w - 24.0, ROW - 2.0);
-            if mouse.is_some_and(|p| z.has(p)) {
-                c.fill(z, 11.0, WHITE.a(0.07));
-            }
-            self.face(c, &t.it, b(z.x + 10.0, z.mid().1 - 12.0, 24.0, 24.0));
-            let more = b(z.x + z.w - 80.0, z.mid().1 - 14.0, 72.0, 28.0);
-            let room = z.w - 46.0 - 90.0;
-            let two = !t.tip.is_empty() && t.tip != t.it.name;
-            let s = c.text.fit(&t.it.name, 13.5 * c.s, true, room * c.s);
-            c.write(&s, z.x + 46.0, z.mid().1 - if two { 8.0 } else { 0.0 }, 13.5, true, TEXT);
-            if two {
-                let s = c.text.fit(&t.tip, 11.0 * c.s, false, room * c.s);
-                c.write(&s, z.x + 46.0, z.mid().1 + 10.0, 11.0, false, SOFT);
-            }
-            button(c, more, "メニュー", mouse, false);
-            if a > 0.4 {
-                self.hits.push((z, Hit::Tray(t.it.id.clone())));
-                self.hits.push((more, Hit::TrayMenu(t.it.id.clone())));
-            }
-        }
-        c.alpha = whole;
-        c.fill(b(r.x + 18.0, end + 6.0, w - 36.0, 1.0), 0.0, WHITE.a(0.1));
-        let z = b(r.x + 18.0, end + 16.0, w - 36.0, 32.0);
+        // 名前は、使い方の説明と同じ場所に出す。カードの大きさは変わらない
+        let (s, ink) = on.map_or(("右クリックで、終了などを選べます", SOFT), |t| (t.it.name.as_str(), TEXT));
+        let s = c.text.fit(s, 12.0 * c.s, on.is_some(), (w - 40.0) * c.s);
+        c.write(&s, r.x + 20.0, r.y + 47.0, 12.0, on.is_some(), ink);
+        let end = top + room;
+        c.fill(b(r.x + 18.0, end + 8.0, w - 36.0, 1.0), 0.0, WHITE.a(0.1));
+        let z = b(r.x + 18.0, end + 18.0, w - 36.0, 32.0);
         button(c, z, "元のタスクバーを出す", mouse, false);
         self.hits.push((z, Hit::Peek));
     }

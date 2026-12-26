@@ -115,7 +115,9 @@ fn main() {
     m.files = [("blender_練習", r"D:\CG", true), ("カット03_blend.blend", r"D:\CG\工場ロボット\シーン", false), ("Blender ショートカット一覧.pdf", r"C:\Users\me\Documents\資料", false)].map(|(n, p, dir)| File { it: item(n, Some(if dir { icon(255, 200, 80) } else { icon(200, 210, 220) })), place: p.into(), dir }).to_vec();
     m.pick = 3;
     shot(&m, None, 2.0, 1.0);
-    m.tray = [("Discord", "Discord", 0), ("Steam", "Steam", 1), ("Windows Security notification icon", "Windows セキュリティ - 操作は不要です。", 2)].map(|(n, t, i)| ui::Behind { it: item(n, Some([icon(110, 110, 240), icon(40, 70, 110), icon(80, 160, 240)][i].clone())), tip: t.into() }).to_vec();
+    m.tray = (0..13).map(|k| ui::Behind { it: item(["Discord", "Steam", "Windows Security notification icon"][k % 3], if k == 7 { None } else { Some(icon((k * 67 % 200) as u8 + 40, (k * 31 % 200) as u8 + 40, 190)) }) }).collect();
     m.card = Some(Card::Tray);
-    shot(&m, Some((1270.0, 380.0)), 2.0, 1.0);
+    shot(&m, Some((1400.0, 540.0)), 2.0, 1.0);
+    m.tray.truncate(3);
+    shot(&m, None, 2.0, 1.0);
 }
