@@ -190,9 +190,9 @@ impl Behind {
             // 上からの光、縁の内側のほのかな明るさ、縁に走る細い光
             let lit = (-nx * 0.50 - ny * 0.87).max(0.0);
             let under = (nx * 0.50 + ny * 0.87).max(0.0);
-            let sheen = 0.055 * (1.0 - y / h.min(60.0 * s)).max(0.0);
-            let glow = t.powi(3) * (0.05 + 0.10 * lit + 0.05 * under);
-            let line = (1.0 - (d - 0.6 * s).abs() / (0.9 * s)).clamp(0.0, 1.0) * (0.13 + 0.62 * lit * lit + 0.32 * under * under);
+            let sheen = 0.030 * (1.0 - y / h.min(60.0 * s)).max(0.0);
+            let glow = t.powi(3) * (0.02 + 0.04 * lit + 0.02 * under);
+            let line = (1.0 - (d - 0.6 * s).abs() / (0.8 * s)).clamp(0.0, 1.0) * (0.08 + 0.25 * lit * lit + 0.12 * under * under);
             let white = (sheen + glow + line).min(0.8);
             // ごく細かい粒で、色の段を消す
             let g = ((i as u32).wrapping_mul(0x9e37_79b1).rotate_left(13).wrapping_mul(0x85eb_ca77) >> 24) as f32 / 255.0 - 0.5;
