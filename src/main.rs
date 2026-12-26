@@ -8,6 +8,8 @@ mod mix;
 mod paint;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sea;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod tune;
 mod ui;
 #[cfg(windows)]
 mod win;
@@ -49,7 +51,7 @@ fn main() {
     let app = |id: &str, i, open, active| App { id: id.into(), name: id.into(), icon: i, open, active, alert: id == "Discord" };
     let mut m = Model {
         apps: vec![app("エクスプローラー", Some(icon(255, 200, 80)), 1, false), app("Google Chrome", Some(icon(80, 160, 240)), 2, true), app("Blender", Some(icon(240, 130, 40)), 1, false), app("Discord", Some(icon(110, 110, 240)), 1, false), app("すいすい", None, 0, false), app("Visual Studio Code", Some(icon(40, 140, 210)), 0, false)],
-        media: Some(Media { title: "夜明けのドライブ".into(), artist: "架空のバンド".into(), tint: cover.colour(), art: Some(cover), playing: true, at: 83.0, len: 214.0 }),
+        media: Some(Media { title: "夜明けのドライブ".into(), artist: "架空のバンド".into(), tint: cover.colour(), art: Some(cover), playing: true, rest: false, at: 83.0, len: 214.0 }),
         cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 9, 26),
     };
     let mut n = 0;
@@ -60,7 +62,6 @@ fn main() {
         let mut p = tiny_skia::Pixmap::new((1700.0 * s) as u32, ((if big(m) { TALLER } else { TALL }) * s) as u32).unwrap();
         for _ in 0..(wait * 60.0) as u32 {
             u.frame(m, mouse, 1.0 / 60.0, &mut p, &mut text, s);
-            u.news = None;
         }
         let t = std::time::Instant::now();
         for _ in 0..50 {

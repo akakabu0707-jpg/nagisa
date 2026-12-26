@@ -994,11 +994,12 @@ impl Bar {
                 tint: self.cover.as_ref().map_or(Ink(0x4c, 0xc9, 0xd9, 1.0), |c| c.colour()),
                 art: self.cover.clone(),
                 playing: p.playing,
+                rest: p.rest && !p.playing,
                 at: if p.len > 0.0 { at.min(p.len) } else { at },
                 len: p.len,
             }
         });
-        let key = |m: &Option<ui::Media>, open: bool| m.as_ref().map(|m| (m.title.clone(), m.artist.clone(), m.playing, m.art.as_ref().map(Rc::as_ptr), if open { m.at as u32 } else { 0 }));
+        let key = |m: &Option<ui::Media>, open: bool| m.as_ref().map(|m| (m.title.clone(), m.artist.clone(), m.playing, m.rest, m.art.as_ref().map(Rc::as_ptr), if open { m.at as u32 } else { 0 }));
         let other = key(&m, false) != key(&self.model.media, false);
         let second = key(&m, true) != key(&self.model.media, true);
         for p in &mut self.panes {
@@ -1214,6 +1215,7 @@ impl Bar {
                     }
                     p.seen = Instant::now();
                     p.playing = !p.playing;
+                    p.rest = false;
                 }
                 self.media();
                 let _ = self.todo.send(Do::Toggle);
@@ -1495,7 +1497,6 @@ impl Bar {
                         p.card = None;
                         p.dirty = true;
                     }
-                    p.dirty |= p.ui.news.is_some();
                 }
                 self.watch();
                 self.place();

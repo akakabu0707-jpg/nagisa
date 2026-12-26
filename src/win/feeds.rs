@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Foundation::TimeSpan;
+use crate::tune::{Heard, Show, Tune};
 use windows::Media::Control::*;
 use windows::Storage::Streams::*;
 use windows::Win32::Foundation::FILETIME;
@@ -19,6 +20,8 @@ pub struct Playing {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    /// 止まってしばらくたっている
+    pub rest: bool,
     pub at: f32,
     pub len: f32,
     pub seen: Instant,
@@ -180,14 +183,19 @@ fn seconds(t: TimeSpan) -> f32 {
 fn is_playing(s: &Session) -> bool {
     s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
 }
-/// Windowsが選んだものより、実際に鳴っているものを先に見る
-fn session(m: &Manager) -> Option<Session> {
+/// 今ある再生の一覧。Windowsが選んだものを先頭に
+fn sessions(m: &Manager) -> Vec<(Session, Heard)> {
     let cur = m.GetCurrentSession().ok();
-    if cur.as_ref().is_some_and(is_playing) {
-        return cur;
-    }
-    let v = m.GetSessions().ok()?;
-    (0..v.Size().ok()?).filter_map(|i| v.GetAt(i).ok()).find(is_playing).or(cur)
+    let from = |s: &Session| s.SourceAppUserModelId().map(|x| x.to_string()).unwrap_or_default();
+    let first = cur.as_ref().map(from);
+    let mut v: Vec<Session> = m.GetSessions().map(|v| (0..v.Size().unwrap_or(0).min(16)).filter_map(|i| v.GetAt(i).ok()).collect()).unwrap_or_default();
+    v.sort_by_key(|s| Some(from(s)) != first);
+    v.into_iter().filter_map(|s| {
+        let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let title = p.Title().ok()?.to_string();
+        let h = Heard { from: from(&s), title, artist: p.Artist().map(|a| a.to_string()).unwrap_or_default(), playing: is_playing(&s) };
+        (!h.title.is_empty()).then_some((s, h))
+    }).collect()
 }
 fn cover(r: IRandomAccessStreamReference) -> Option<Raw> {
     let s = r.OpenReadAsync().ok()?.join().ok()?;
@@ -215,6 +223,8 @@ pub fn media_thread(todo: Receiver<Do>, tell: impl Fn(News) + Send + 'static) {
         let mut was = (String::new(), String::new());
         let mut tries = 0;
         let mut had = false;
+        let mut tune = Tune::default();
+        let start = Instant::now();
         loop {
             let ask = match todo.recv_timeout(Duration::from_millis(if had { 800 } else { 1500 })) {
                 Ok(d) => Some(d),
@@ -230,23 +240,28 @@ pub fn media_thread(todo: Receiver<Do>, tell: impl Fn(News) + Send + 'static) {
                     continue;
                 }
             }
-            let s = manager.as_ref().and_then(session);
-            if let (Some(s), Some(d)) = (&s, ask) {
-                let _ = match d {
-                    Do::Toggle => s.TryTogglePlayPauseAsync(),
-                    Do::Next => s.TrySkipNextAsync(),
-                    Do::Prev => s.TrySkipPreviousAsync(),
-                }.and_then(|a| a.join());
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            let now = s.and_then(|s| {
-                let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-                let title = p.Title().ok()?.to_string();
-                if title.is_empty() {
-                    return None;
+            let look = |m: &Option<Manager>| m.as_ref().map(sessions).unwrap_or_default().into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+            let (mut all, mut heard) = look(&manager);
+            if let Some(d) = ask {
+                // 押した相手は、いま出ているもの。ほかのアプリを止めてしまわない
+                if let Some(s) = tune.target(&heard).map(|i| &all[i]) {
+                    let _ = match d {
+                        Do::Toggle => s.TryTogglePlayPauseAsync(),
+                        Do::Next => s.TrySkipNextAsync(),
+                        Do::Prev => s.TrySkipPreviousAsync(),
+                    }.and_then(|a| a.join());
+                    tune.asked(start.elapsed().as_secs_f64());
+                    std::thread::sleep(Duration::from_millis(120));
+                    (all, heard) = look(&manager);
                 }
-                let artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
-                let playing = is_playing(&s);
+            }
+            let pick = match tune.step(start.elapsed().as_secs_f64(), &heard) {
+                Show::Hold => continue,
+                Show::Nothing => None,
+                Show::This { at, rest } => Some((all.swap_remove(at), heard.swap_remove(at), rest)),
+            };
+            let now = pick.map(|(s, h, rest)| {
+                let Heard { title, artist, playing, from } = h;
                 let (mut at, mut len) = (0.0, 0.0);
                 if let Ok(t) = s.GetTimelineProperties() {
                     at = t.Position().map(seconds).unwrap_or(0.0);
@@ -268,13 +283,15 @@ pub fn media_thread(todo: Receiver<Do>, tell: impl Fn(News) + Send + 'static) {
                 // 絵は曲名より少し遅れて届くことがある
                 let art = (key != was).then(|| {
                     was = key;
-                    let first = p.Thumbnail().ok().and_then(cover);
-                    first.or_else(|| {
+                    // 曲名は書かず、どのアプリかだけを残す
+                    super::conf::log(&format!("再生中の表示: {from}"));
+                    let get = || s.TryGetMediaPropertiesAsync().ok()?.join().ok()?.Thumbnail().ok().and_then(cover);
+                    get().or_else(|| {
                         std::thread::sleep(Duration::from_millis(500));
-                        s.TryGetMediaPropertiesAsync().ok()?.join().ok()?.Thumbnail().ok().and_then(cover)
+                        get()
                     })
                 });
-                Some(Playing { title, artist, playing, at, len, seen: Instant::now(), art })
+                Playing { title, artist, playing, rest, at, len, seen: Instant::now(), art }
             });
             if now.is_none() {
                 was = Default::default();

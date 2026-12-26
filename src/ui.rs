@@ -11,6 +11,8 @@ pub const TALLER: f32 = 720.0;
 /// Windows 11のタスクバーと同じ高さ
 pub const BAR: f32 = 48.0;
 const ISLE: f32 = 40.0;
+/// 再生中の島の幅
+const WIDE: f32 = 190.0;
 const ICON: f32 = 28.0;
 const REACH: f32 = 84.0;
 
@@ -37,6 +39,8 @@ pub struct Media {
     pub art: Option<Rc<Art>>,
     pub tint: Ink,
     pub playing: bool,
+    /// 止まってしばらくたっているので、絵だけにする
+    pub rest: bool,
     /// 今の位置と長さ。長さが0なら分からない
     pub at: f32,
     pub len: f32,
@@ -181,8 +185,6 @@ pub struct Ui {
     dock: (f32, f32),
     media_w: Spring,
     show_media: Option<Media>,
-    /// 曲が変わった時刻。しばらく長く伸ばして曲名を見せる
-    pub news: Option<std::time::Instant>,
     card: Option<Card>,
     card_t: Spring,
     pub hits: Vec<(Box4, Hit)>,
@@ -227,7 +229,7 @@ fn clock(s: f32) -> String {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, news: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None }
+        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None }
     }
     pub fn sync(&mut self, apps: &[App]) {
         let first = self.slots.is_empty();
@@ -389,29 +391,22 @@ impl Ui {
 
         // 再生中
         if let Some(n) = &m.media {
-            let new = self.show_media.as_ref().is_none_or(|o| o.title != n.title || o.artist != n.artist);
-            if new || self.show_media.as_ref().is_some_and(|o| !o.playing) && n.playing {
-                self.news = Some(std::time::Instant::now());
-            }
             self.show_media = Some(n.clone());
-        }
-        if self.news.is_some_and(|t| t.elapsed().as_secs_f32() > 4.5) {
-            self.news = None;
         }
         let room = (edge - 24.0).min(320.0);
         if let Some(n) = &self.show_media {
             let near = mouse.is_some_and(|p| p.1 > tall - BAR && p.0 > edge - 12.0 - self.media_w.x.max(40.0) && p.0 < edge - 6.0);
-            let news = self.news.is_some() && n.playing;
             let tw = c.text.width(&n.title, 13.0 * scale, true) / scale;
             let aw = c.text.width(&n.artist, 11.0 * scale, false) / scale;
             self.media_w.to = if m.media.is_none() {
                 0.0
-            } else if news || near {
-                (tw.max(aw) + 66.0).clamp(120.0, 320.0).min(room)
-            } else if n.playing {
-                (tw + 60.0).clamp(90.0, 190.0).min(room)
-            } else {
+            } else if near {
+                (tw.max(aw) + 66.0).clamp(WIDE, 320.0).min(room)
+            } else if n.rest {
                 ISLE
+            } else {
+                // 曲名の長さでは変えない。曲が変わっても、止めても、幅はそのまま
+                WIDE.min(room)
             };
             busy |= self.media_w.step(dt, 15.0, 0.2);
             let w = self.media_w.x;
@@ -430,7 +425,7 @@ impl Ui {
                 let inner = w - 60.0;
                 if inner > 16.0 {
                     c.alpha *= ((inner - 16.0) / 40.0).clamp(0.0, 1.0);
-                    let two = (((w - 200.0) / 50.0).clamp(0.0, 1.0)).max(if tw + 66.0 < 200.0 && (near || news) { 1.0 } else { 0.0 });
+                    let two = (((w - 200.0) / 50.0).clamp(0.0, 1.0)).max(if tw + 66.0 < 200.0 && near { 1.0 } else { 0.0 });
                     let two = if n.artist.is_empty() { 0.0 } else { two };
                     let t = c.text.fit(&n.title, 13.0 * scale, true, inner * scale + 6.0);
                     c.write(&t, art.x + 38.0, cy - 7.5 * two - 0.5, 13.0, true, TEXT);
