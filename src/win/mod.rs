@@ -242,7 +242,6 @@ struct Pane {
     band: HWND,
     /// 下に敷いた、後ろの窓が透けるガラス
     sheets: live::Sheets,
-    low: Spring,
     peeping: bool,
     ui: Ui,
     map: tiny_skia::Pixmap,
@@ -388,7 +387,7 @@ impl Pane {
             ui.lively = lively;
             ui.sync(apps);
             Some(Pane {
-                hwnd, band, ui, m, sheets: Default::default(), low: Spring::default(), peeping: false,
+                hwnd, band, ui, m, sheets: Default::default(), peeping: false,
                 map: tiny_skia::Pixmap::new(w as u32, h as u32)?,
                 screen: Screen::new(w, h)?,
                 foot: Spring::at(m.work.bottom as f32),
@@ -965,8 +964,9 @@ impl Bar {
             unsafe {
                 let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                 let _ = SetWindowPos(p.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f);
-                p.sheets.raise(p.hwnd);
+                // 上から、バー、ガラス、帯の順。ガラスは帯の色も透かす
                 let _ = SetWindowPos(p.band, Some(p.hwnd), 0, 0, 0, 0, f);
+                p.sheets.raise(p.hwnd);
             }
         }
     }
@@ -977,20 +977,22 @@ impl Bar {
             let dt2 = if self.lively { dt } else { 10.0 };
             let tucked = p.hidden();
             let mut moving = p.foot.step(dt2, 16.0, 0.3);
+            let band = p.band_at;
             moving |= p.draw_band(dt2, tucked);
+            if band != p.band_at {
+                p.sheets.raise(p.hwnd);
+            }
             self.model.card = p.card.clone();
             let mon = p.m.mon;
-            // 帯が出ている間は、帯の色になじませる
+            // 使えるPCでは、いつも同じガラスで通す。後ろに窓が来ても来なくても、質感は切り替わらない
             let live = self.live.is_some();
-            p.low.to = (live && p.fade.to == 0.0 && p.fade.x < 0.05 && !tucked && p.desk.as_ref().is_some_and(|d| d.low)) as u8 as f32;
-            moving |= p.low.step(dt2, 14.0, 0.01);
             let back = self.backs.iter().find(|b| b.0 == (mon.left, mon.top, mon.right, mon.bottom)).map(|b| b.1.clone());
             self.text.behind = back.map(|b| crate::glass::Behind {
                 back: b,
                 at: (((mon.right - mon.left - p.screen.size.0) / 2) as f32, p.foot.to - mon.top as f32 - p.screen.size.1 as f32),
                 tone: p.tone,
                 fade: p.fade.x,
-                low: p.low.x,
+                low: live as u8 as f32,
                 high: live as u8 as f32,
             });
             p.busy = p.ui.frame(&self.model, p.mouse, dt, &mut p.map, &mut self.text, p.m.scale) | moving;
@@ -1030,7 +1032,6 @@ impl Bar {
     fn no_live(&mut self) {
         self.panes.iter_mut().for_each(|p| {
             p.sheets = Default::default();
-            p.low = Spring::default();
         });
         self.live = None;
         live::fine();
