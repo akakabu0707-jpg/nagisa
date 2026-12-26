@@ -280,6 +280,8 @@ struct Bar {
     before: isize,
     /// つまみをつかんでいる。(画面、つまみ、溝)
     drag: Option<(usize, Hit, crate::paint::Box4)>,
+    /// アイコンを押した場所。（画面、アプリ、押した横位置、つかんだところと真ん中のずれ、動かし始めたか）
+    carry: Option<(usize, String, f32, f32, bool)>,
     /// 自分で音量を動かした直後は、届いた古い値で戻さない
     held: Instant,
     /// 前の窓と、最大化・最小化の様子
@@ -1079,6 +1081,9 @@ impl Bar {
     }
     /// アイコンに少し乗せていると開き、離れると閉じる。待っている間は true
     fn hovering(&mut self) -> bool {
+        if self.carry.is_some() {
+            return false;
+        }
         let open = self.peeking_at();
         if open.is_some() || self.hover.is_some() {
             // 「離れた」の知らせは遅れることがあるので、今の場所を直接見る
@@ -1105,7 +1110,7 @@ impl Bar {
             self.calm = None;
         }
         // ほかのカードを出している間は、邪魔をしない
-        let free = self.confirm.is_none() && self.drag.is_none() && self.panes.iter().all(|p| matches!(p.card, None | Some(Card::Windows(_) | Card::Notice(..))));
+        let free = self.confirm.is_none() && self.drag.is_none() && self.carry.is_none() && self.panes.iter().all(|p| matches!(p.card, None | Some(Card::Windows(_) | Card::Notice(..))));
         let on = on.filter(|o| free && self.calm.as_ref() != Some(&o.1));
         match (&on, &self.hover) {
             (Some(a), Some(b)) if (a.0, &a.1) == (b.0, &b.1) => {}
@@ -1158,6 +1163,73 @@ impl Bar {
             self.all_dirty();
         }
     }
+    /// 覚えた並びに直す。知らないアプリは後ろへ
+    fn arrange(&mut self) {
+        let o = &self.conf.order;
+        if !o.is_empty() {
+            self.infos.sort_by_key(|i| o.iter().position(|x| *x == i.id).unwrap_or(usize::MAX));
+        }
+    }
+    /// アイコンをつかんで動かす。となりを越えるたびに、その場で入れ替わる
+    fn carry(&mut self, x: f32) {
+        let Some((n, id, from, off, going)) = self.carry.clone() else { return };
+        if !going {
+            // 押したときの少しのぶれでは動かさない
+            if (x - from).abs() < 7.0 {
+                return;
+            }
+            self.unpeek();
+            self.hover = None;
+            self.calm = Some(id.clone());
+            if let Some(c) = &mut self.carry {
+                c.4 = true;
+            }
+        }
+        let Some(p) = self.panes.get_mut(n) else { return };
+        let wide = p.screen.size.0 as f32 / p.m.scale;
+        let mid = x - off;
+        p.ui.carry = Some((id.clone(), mid));
+        p.dirty = true;
+        let to = p.ui.place_of(mid, wide);
+        let Some(now) = self.infos.iter().position(|i| i.id == id) else { return };
+        let to = to.min(self.infos.len() - 1);
+        if to != now {
+            let i = self.infos.remove(now);
+            self.infos.insert(to, i);
+            // 今は出ていないアプリの順番も忘れない。前にいたとなりの近くに残す
+            let mut v: Vec<String> = self.infos.iter().map(|i| i.id.clone()).collect();
+            let mut before: Option<String> = None;
+            for o in self.conf.order.clone() {
+                if !v.contains(&o) {
+                    let at = before.as_ref().and_then(|b| v.iter().position(|x| x == b)).map_or(0, |i| i + 1);
+                    v.insert(at, o.clone());
+                }
+                before = Some(o);
+            }
+            v.truncate(200);
+            self.conf.order = v;
+            self.panes.iter_mut().for_each(|p| p.ui.shuffled());
+            self.apps();
+        }
+    }
+    /// 離した。動かしていたなら true
+    fn put_down(&mut self) -> bool {
+        let Some((n, id, .., going)) = self.carry.take() else { return false };
+        if going {
+            // 離した直後に、プレビューを開かない
+            self.calm = Some(id);
+            if let Some(p) = self.panes.get_mut(n) {
+                p.ui.carry = None;
+                p.down = None;
+            }
+            self.conf.save();
+            self.all_dirty();
+        }
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        going
+    }
     fn media(&mut self) {
         let m = self.playing.as_ref().map(|p| {
             let at = p.at + if p.playing { p.seen.elapsed().as_secs_f32() } else { 0.0 };
@@ -1205,6 +1277,7 @@ impl Bar {
                         }
                     }
                     self.infos = v;
+                    self.arrange();
                     self.apps();
                     if d != self.desks {
                         self.desks = d;
@@ -1608,6 +1681,9 @@ impl Bar {
                     if p.ui.lift.is_some() {
                         let y = y / p.m.scale;
                         self.lift(n, y);
+                    } else if self.carry.as_ref().is_some_and(|c| c.0 == n) {
+                        let x = x / self.panes[n].m.scale;
+                        self.carry(x);
                     }
                 }
             }
@@ -1628,6 +1704,10 @@ impl Bar {
                         p.ui.lift = Some((id, m.1));
                         p.dirty = true;
                         self.held = Instant::now();
+                    } else if let (Some(Hit::App(id)), Some(m)) = (p.down.clone(), p.mouse) {
+                        unsafe { SetCapture(p.hwnd) };
+                        let mid = p.ui.middle(&id).unwrap_or(m.0);
+                        self.carry = Some((n, id, m.0, m.0 - mid, false));
                     } else if let (Some(h @ Hit::Slide(..)), Some(m)) = (p.down.clone(), p.mouse) {
                         if let Some(t) = p.ui.track(&h) {
                             unsafe { SetCapture(p.hwnd) };
@@ -1638,6 +1718,9 @@ impl Bar {
                 }
             }
             Ev::Up(h) => {
+                if self.put_down() {
+                    return;
+                }
                 if self.panes.iter_mut().any(|p| p.ui.lift.take().is_some()) {
                     self.held = Instant::now();
                     // つながっていない出口の順番も忘れないように、後ろに残す
@@ -1709,6 +1792,10 @@ impl Bar {
                 }
             }
             Ev::Tick => {
+                // 離したことが伝わらなかったとき（ほかの窓に割り込まれたなど）に、つかんだままにしない
+                if self.carry.is_some() && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
+                    self.put_down();
+                }
                 self.clock();
                 self.media();
                 for p in &mut self.panes {
@@ -2059,6 +2146,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             host_at: Default::default(),
             before: 0,
             drag: None,
+            carry: None,
             held: Instant::now(),
             seen: Default::default(),
             grab: None,

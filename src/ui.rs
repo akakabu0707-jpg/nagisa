@@ -191,6 +191,10 @@ struct Slot {
     grow: Spring,
     hop: Option<f32>,
     here: bool,
+    /// 並べ替えたときに、前の場所からすべって動く
+    slide: Spring,
+    was: f32,
+    moved: bool,
 }
 
 pub struct Ui {
@@ -208,6 +212,8 @@ pub struct Ui {
     tall: f32,
     /// 持ち上げている出口と、マウスの高さ
     pub lift: Option<(String, f32)>,
+    /// つかんでいるアイコンと、その真ん中の横位置
+    pub carry: Option<(String, f32)>,
     /// 出口ごとの、一覧の中での高さ。入れ替わるとすべって動く
     rows: Vec<(String, Spring)>,
     /// 出口の箱の、今の場所（上端、下端）
@@ -252,14 +258,33 @@ fn clock(s: f32) -> String {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None, views: vec![], sill: None }
+        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, carry: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None, views: vec![], sill: None }
+    }
+    /// アイコン1つ分の幅と、いちばん左のアイコン（スタートの次）の左端
+    fn spots(&self, wide: f32) -> (f32, f32) {
+        let count = 1.0 + self.slots.iter().map(|s| s.grow.x).sum::<f32>();
+        let step = ((wide - 1120.0) / count).clamp(30.0, 44.0);
+        (step, wide / 2.0 - count * step / 2.0 + step)
+    }
+    /// つかんでいるアイコンの場所から、何番目に入るかを決める
+    pub fn place_of(&self, x: f32, wide: f32) -> usize {
+        let (step, left) = self.spots(wide);
+        (((x - left) / step).floor().max(0.0) as usize).min(self.slots.len().saturating_sub(1))
+    }
+    /// アイコンの今の真ん中
+    pub fn middle(&self, id: &str) -> Option<f32> {
+        self.hits.iter().find(|(_, h)| matches!(h, Hit::App(i) if i == id)).map(|(r, _)| r.mid().0)
+    }
+    /// 並べ替えた。次に描くとき、前の場所からすべらせる
+    pub fn shuffled(&mut self) {
+        self.slots.iter_mut().for_each(|s| s.moved = true);
     }
     pub fn sync(&mut self, apps: &[App]) {
         let first = self.slots.is_empty();
         let mut old: Vec<Option<Slot>> = std::mem::take(&mut self.slots).into_iter().map(Some).collect();
         for a in apps {
             let was = old.iter_mut().find(|s| s.as_ref().is_some_and(|s| s.app.id == a.id)).and_then(Option::take);
-            let mut s = was.unwrap_or(Slot { app: a.clone(), grow: Spring::at(if first { 1.0 } else { 0.0 }), hop: None, here: true });
+            let mut s = was.unwrap_or(Slot { app: a.clone(), grow: Spring::at(if first { 1.0 } else { 0.0 }), hop: None, here: true, slide: Spring::default(), was: 0.0, moved: false });
             if a.open > 0 && s.app.open == 0 {
                 s.hop = None;
             }
@@ -349,14 +374,36 @@ impl Ui {
         let dock = b(self.dock.0, cy - ISLE / 2.0, self.dock.1 - self.dock.0, ISLE);
         isle(&mut c, dock, BASE);
         self.hits.push((dock, Hit::Bar));
-        let mut at = left;
-        let mut label = None;
+        let mut at = left + step;
+        for s in &mut self.slots {
+            let held = self.carry.as_ref().filter(|c| c.0 == s.app.id).map(|c| (c.1 - step / 2.0).clamp(left + step * 0.6, left + total - step));
+            if std::mem::take(&mut s.moved) {
+                s.slide.x = s.was - at;
+            }
+            if let Some(x) = held {
+                // つかんでいる間は、カーソルに付いてくる
+                s.slide = Spring { x: x - at, v: 0.0, to: 0.0 };
+                busy = true;
+            } else {
+                busy |= s.slide.step(dt, 22.0, 0.2);
+            }
+            s.was = at + s.slide.x;
+            at += step * s.grow.x.clamp(0.0, 1.0);
+        }
+        let held = self.carry.as_ref().and_then(|c| self.slots.iter().position(|s| s.app.id == c.0)).map(|i| i + 1);
+        let mut starts = vec![left];
         for i in 0..=self.slots.len() {
             let grow = if i == 0 { 1.0 } else { self.slots[i - 1].grow.x.clamp(0.0, 1.0) };
-            let (from, to) = (at, at + step * grow);
-            let k = zoom(at + step * grow / 2.0 - last, amount);
-            at += step * grow;
-            let mid = (from + to) / 2.0;
+            starts.push(starts[i] + step * grow);
+        }
+        let mut label = None;
+        // つかんでいるものは、最後に描いて一番手前に
+        for i in (0..=self.slots.len()).filter(|i| Some(*i) != held).chain(held) {
+            let grow = if i == 0 { 1.0 } else { self.slots[i - 1].grow.x.clamp(0.0, 1.0) };
+            let (from, to) = (starts[i], starts[i + 1]);
+            let slide = if i == 0 { 0.0 } else { self.slots[i - 1].slide.x };
+            let mid = (from + to) / 2.0 + slide;
+            let k = if held.is_none() { zoom((from + to) / 2.0 - last, amount) } else if held == Some(i) { (step - 3.0) / icon } else { 1.0 };
             let size = icon * k * grow;
             let foot = cy + icon / 2.0 - 2.0;
             let zone = b(from, cy - ISLE / 2.0 - 4.0, to - from, ISLE + 8.0);
@@ -377,7 +424,7 @@ impl Ui {
                 continue;
             }
             let s = &self.slots[i - 1];
-            let up = s.hop.map_or(0.0, |t| (t * std::f32::consts::PI / 0.55).sin().abs() * 15.0 * (1.0 - t / 3.6));
+            let up = if held == Some(i) { 5.0 } else { 0.0 } + s.hop.map_or(0.0, |t| (t * std::f32::consts::PI / 0.55).sin().abs() * 15.0 * (1.0 - t / 3.6));
             c.alpha = grow;
             let r = b(mid - size / 2.0, foot - size - up, size, size);
             match &s.app.icon {
@@ -397,7 +444,7 @@ impl Ui {
             c.alpha = 1.0;
             if s.here {
                 self.hits.push((zone, Hit::App(s.app.id.clone())));
-                if on {
+                if on && held.is_none() {
                     label = Some((mid, foot - size, s.app.name.clone()));
                 }
             }

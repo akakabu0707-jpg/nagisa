@@ -45,6 +45,8 @@ pub struct Conf {
     /// 音の出口の並び。上から順に
     pub outs: Vec<String>,
     pub wishes: Vec<crate::mix::Wish>,
+    /// アイコンの並び。自分で並べ替えてから使う
+    pub order: Vec<String>,
     /// アイコンの番をしない
     pub noicons: bool,
     /// ガラスの質感を使わない
@@ -71,6 +73,8 @@ impl Conf {
                 if let [out, key, volume, mute] = p[..] {
                     c.wishes.push(crate::mix::Wish { out: out.into(), key: key.into(), volume: volume.parse().unwrap_or(1.0), mute: mute == "1" });
                 }
+            } else if let Some(v) = l.strip_prefix("order=") {
+                c.order.push(super::apps::same_app(v));
             } else if let Some(v) = l.strip_prefix("out=") {
                 c.outs.push(v.into());
             } else if l == "pins" {
@@ -103,6 +107,7 @@ impl Conf {
         if self.winkey {
             s += "winkey=1\n";
         }
+        self.order.iter().for_each(|o| s += &format!("order={o}\n"));
         self.outs.iter().for_each(|o| s += &format!("out={o}\n"));
         self.wishes.iter().for_each(|w| s += &format!("wish={}\t{}\t{:.2}\t{}\n", w.out, w.key, w.volume, w.mute as u8));
         if let Some(p) = &self.pins {
