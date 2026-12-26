@@ -23,7 +23,7 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("sea") {
         for (h, n, _) in sea::Hour::ALL {
             let t = std::time::Instant::now();
-            for (k, (at, size)) in [((0, 0), (2560, 1440)), ((-1920, 200), (1920, 1080)), ((2560, 100), (1920, 1080))].into_iter().enumerate() {
+            for (k, (at, size)) in [((0, 0), (2560, 1440)), ((-1920, 365), (1920, 1080)), ((404, 1440), (1920, 1080))].into_iter().enumerate() {
                 let v = sea::paint(h, at, size, 1440.0);
                 image::RgbImage::from_raw(size.0, size.1, v).unwrap().save(format!("/tmp/sea-{n}-{k}.png")).unwrap();
             }

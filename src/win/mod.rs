@@ -809,7 +809,7 @@ impl Bar {
         (self.confirm, self.peek, self.arming, self.auto) = (None, None, None, None);
         self.heal = Instant::now();
         self.all_dirty();
-        conf::log("タスクバーを出しました");
+        conf::log(&format!("タスクバーを出しました {b}"));
         if !a.is_empty() {
             self.notice(a, b);
         }
@@ -1224,7 +1224,11 @@ impl Bar {
                 self.conf.confirmed = Conf::stamp();
                 self.conf.save();
                 self.confirm = None;
-                self.notice("これからよろしく！", "困ったら Ctrl + Alt + Home で、いつでも元のタスクバーに戻せます");
+                if autostart() && blocked() {
+                    self.notice("自動起動がWindows側でオフです", "右クリック →「PCを起動したら自動で始める」から設定を開けます");
+                } else {
+                    self.notice("これからよろしく！", "困ったら Ctrl + Alt + Home で、いつでも元のタスクバーに戻せます");
+                }
                 conf::log("「使う」が押されました");
             }
             Hit::Revert => self.back("", ""),
@@ -1317,7 +1321,7 @@ impl Bar {
         let auto = autostart();
         let v = [
             (if r { "お試しに戻す（元のタスクバーを出す）" } else { "タスクバーを置き換える" }.into(), false, true),
-            ("PCを起動したら自動で始める".into(), auto, sure || auto),
+            (if auto && blocked() { "PCを起動したら自動で始める（Windows側でオフ。押すと設定を開く）" } else { "PCを起動したら自動で始める" }.into(), auto && !blocked(), sure || auto),
             ("Windowsキーでも、なぎさのスタートを開く".into(), self.conf.winkey, true),
             line(),
             ("タスクマネージャー".into(), false, true),
@@ -1335,6 +1339,7 @@ impl Bar {
         match self.menu(at, &v) {
             Some(0) if r => self.back("", ""),
             Some(0) => self.replace(),
+            Some(1) if auto && blocked() => apps::open("ms-settings:startupapps"),
             Some(1) => set_autostart(!auto),
             Some(2) => {
                 self.conf.winkey = !self.conf.winkey;
@@ -1609,6 +1614,28 @@ fn autostart() -> bool {
 fn updater() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("update.bat")).filter(|p| p.is_file())
 }
+/// タスクマネージャーなどで、Windows側から自動起動を止められている
+fn blocked() -> bool {
+    let mut b = [0u8; 12];
+    let mut n = b.len() as u32;
+    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, key, w!("Nagisa"), RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr() as _), Some(&mut n)).is_ok() && n > 0 && b[0] & 1 == 1 }
+}
+/// エクスプローラーが始まってからの秒数。サインインしてから何秒で起こされたかの目安
+fn since_signin() -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    unsafe {
+        let mut p = 0;
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut p));
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p).ok()?;
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, c, d] = &mut t;
+        let ok = GetProcessTimes(h, a, b, c, d).is_ok();
+        let _ = CloseHandle(h);
+        let n = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        ok.then(|| n(windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime()).saturating_sub(n(t[0])) / 10_000_000)
+    }
+}
 fn set_autostart(on: bool) {
     unsafe {
         if on {
@@ -1642,7 +1669,9 @@ pub fn main() {
             if let Ok(h) = one {
                 let _ = CloseHandle(h);
             }
-            if !auto {
+            if auto {
+                conf::log(&format!("自動で起こされましたが、もう動いていました（サインインから{}秒）", since_signin().unwrap_or(0)));
+            } else {
                 say("なぎさはもう動いています。\n終わらせるには、バーを右クリックして「なぎさを終了」を選んでください。");
             }
             return;
@@ -1663,7 +1692,8 @@ pub fn main() {
     if !safe::visible() {
         safe::show();
     }
-    conf::log(&format!("開始 {}（自動: {auto}、前回の異常終了: {crashed}）", env!("CARGO_PKG_VERSION")));
+    conf::log(&format!("開始 {}（自動: {auto}、前回の異常終了: {crashed}、サインインから{}秒）", env!("CARGO_PKG_VERSION"), since_signin().unwrap_or(0)));
+    conf::log(&format!("自動で始める設定: {}、Windows側で止められている: {}", autostart(), blocked()));
     if updated {
         // 置き場所が変わったら、自動で始めるほうも新しい場所に直す
         apps::shortcut();

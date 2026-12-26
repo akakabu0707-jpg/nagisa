@@ -120,10 +120,8 @@ struct Bundle {
     lean: (f32, f32),
     /// 場所ごとの間隔の倍率（道のりの割合、倍率）
     fan: Vec<(f32, f32)>,
-    /// 内側のシートほど、先を短くする割合
-    short: f32,
-    /// 根元の後ろへ回り込み始めるところ
-    tuck: f32,
+    /// 奥へのびるときに、外側へ開く量
+    open: f32,
     /// 色を裏の色へ寄せる量（始まり、終わり）
     hue: (f32, f32),
 }
@@ -143,30 +141,24 @@ impl Bundle {
         }).collect();
         (0..self.count).map(|i| {
             let u = i as f32 / (self.count - 1).max(1) as f32;
-            let end = ((1.0 - self.short * u.powf(1.2) ) * n as f32) as usize;
-            // 端の少し手前から、間隔がすぼまる
-            let mut dots = Vec::with_capacity(end * (deep + 1));
-            for k in 0..end.min(n) {
+            let mut dots = Vec::with_capacity(n * (deep + 1));
+            for k in 0..n {
                 let s = k as f32 / n as f32;
                 let wide = self.pitch * between(&self.fan, s);
                 // 間隔は1枚ごとに少し違う
                 let row = |i: f32| wide * (i + 0.22 * (i * 2.4 + s * 5.0).sin());
-                // 先は、外側のシートに寄り添いながら細くなって終わる
-                let tip = if self.tuck < 1.0 { step(0.985, 1.0, k as f32 / end as f32) } else { 0.0 };
-                let off = row(i as f32) + (row((i as f32 - 1.0).max(0.0)) - row(i as f32)) * tip;
-                // 巻き終わりは、根元の後ろへ回り込む
-                let away = if self.tuck < 1.0 { 0.24 * step(self.tuck, 1.0, s) } else { 0.0 };
+                let off = row(i as f32);
                 // 進む向きの右手側（巻くときの内側）
                 let edge = (l[k].0 - run[k][1] * off, l[k].1 + run[k][0] * off);
                 let sway = (s * 9.0 + u * 1.3).sin();
                 // 奥へは、いつも巻きの外側へ広がりながら伸びる。となりのシートとの間にすき間ができない
-                let open = 0.27 + 0.10 * sway;
+                let open = self.open + 0.10 * sway;
                 let into = [self.lean.0 + open * run[k][1], self.lean.1 - open * run[k][0], 1.0];
                 let long = self.long * (0.75 + 0.25 * (s * 8.0 + 0.6).sin());
                 for j in 0..=deep {
                     let t = (j as f32 / deep as f32).powf(1.6);
                     let bend = 0.22 * t * t;
-                    let q = [edge.0 + (into[0] + bend * run[k][1] * 0.6) * t * long, edge.1 + (into[1] + bend * 0.4) * t * long, self.near + away + t * long];
+                    let q = [edge.0 + (into[0] + bend * run[k][1] * 0.6) * t * long, edge.1 + (into[1] + bend * 0.4) * t * long, self.near + t * long];
                     let into2 = [into[0] + 1.8 * bend * run[k][1], into[1] + 1.2 * bend, 1.0];
                     let f = 1.9 / (1.9 + q[2]);
                     dots.push(Dot { x: EYE.0 + (q[0] - EYE.0) * f, y: EYE.1 + (q[1] - EYE.1) * f, z: q[2], n: unit(cross(run[k], into2)), t: t * long, gap: if i == 0 { wide * 2.6 } else { wide }, hue: self.hue.0 + (self.hue.1 - self.hue.0) * s + 0.10 * (u - 0.5) });
@@ -176,46 +168,24 @@ impl Bundle {
         }).collect()
     }
 }
-/// 線の、いちばん先が (x, y) に来るように動かす
-fn place(mut v: Vec<(f32, f32)>, from: usize, to: (f32, f32)) -> Vec<(f32, f32)> {
-    // 先のほうの輪の、真ん中
-    let part = &v[v.len() * from / 100..];
-    let (sx, sy) = part.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
-    let (dx, dy) = (to.0 - sx / part.len() as f32, to.1 - sy / part.len() as f32);
-    v.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+/// 線の、道のり `from` のところが `to` に来るように動かす
+fn place(mut v: Vec<(f32, f32)>, from: f32, to: (f32, f32)) -> Vec<(f32, f32)> {
+    let p = v[((v.len() - 1) as f32 * from) as usize];
+    v.iter_mut().for_each(|q| *q = (q.0 - p.0 + to.0, q.1 - p.1 + to.1));
     v
 }
 
 fn scene() -> Vec<Sheet> {
     let mut v = vec![];
-    // 主役。左の遠くから来て、メイン画面で大きく巻く波
-    let r = 0.36;
-    let arc = |deg: f32, r: f32| deg.to_radians() * r;
-    let climb = 3.9;
-    let mut turns = vec![(0.0, 4.0), (0.8, -8.0), (1.6, 9.0), (2.4, -9.0), (3.1, 1.0), (climb, 62.0)];
-    let (mut at, mut deg, mut rr) = (climb + 0.10, 66.0f32, r);
-    turns.push((at, deg));
-    while deg > -372.0 {
-        at += arc(24.0, rr);
-        deg -= 24.0;
-        rr *= 0.955;
-        turns.push((at, deg));
-    }
-    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, at), 72, (1.02, 0.41)), count: 11, pitch: 0.030, long: 0.46, near: 0.0, lean: (0.05, -0.05), fan: vec![(0.0, 1.5), (0.30, 1.1), (0.45, 1.6), (0.57, 0.95), (0.68, 0.80), (0.80, 0.70), (0.90, 0.62), (1.0, 0.58)], short: 0.0, tuck: 0.76, hue: (0.55, -0.05) }.build());
-    // 少し奥の、小さめの波
-    let r2 = 0.24;
-    let mut turns = vec![(0.0, 2.0), (1.0, -4.0), (2.0, 5.0), (3.2, -3.0), (4.2, 3.0), (4.9, 15.0), (5.5, -2.0), (6.05, 58.0)];
-    let (mut at, mut deg, mut rr) = (6.14, 62.0f32, r2);
-    turns.push((at, deg));
-    while deg > -250.0 {
-        at += arc(24.0, rr);
-        deg -= 24.0;
-        rr *= 0.955;
-        turns.push((at, deg));
-    }
-    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, at), 78, (2.55, 0.52)), count: 10, pitch: 0.021, long: 0.62, near: 0.45, lean: (0.03, -0.05), fan: vec![(0.0, 1.6), (0.62, 1.9), (0.80, 1.35), (0.88, 0.95), (0.95, 0.78), (1.0, 0.45)], short: 0.040, tuck: 0.92, hue: (-0.6, 0.80) }.build());
-    // 手前を横切る、ゆるいうねり
-    v.extend(Bundle { line: draw((-3.4, 1.12), &[(0.0, 3.0), (0.9, -6.0), (1.7, 6.0), (2.6, -4.0), (3.4, 3.0), (4.2, 13.0), (5.1, 18.0), (5.9, 7.0), (6.6, -13.0), (7.4, 3.0), (8.2, 8.0), (9.0, -5.0)], 9.0), count: 9, pitch: 0.036, long: 0.55, near: -0.28, lean: (0.03, -0.02), fan: vec![(0.0, 1.0), (0.2, 1.5), (0.38, 0.8), (0.55, 1.5), (0.72, 0.9), (0.88, 1.5), (1.0, 1.0)], short: 0.0, tuck: 1.0, hue: (0.9, 0.35) }.build());
+    // 主役。左の遠くから来て、メイン画面をゆったり越え、右下へ抜ける
+    let turns = [(0.0, 2.0), (0.9, -7.0), (1.7, 5.0), (2.4, 20.0), (3.0, 34.0), (3.6, 17.0), (4.2, -12.0), (4.8, -30.0), (5.5, -26.0), (6.3, -8.0), (7.2, 7.0), (8.4, -4.0)];
+    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, 8.4), 4.0 / 8.4, (1.02, 0.36)), count: 12, pitch: 0.044, long: 0.50, near: 0.0, lean: (0.10, -0.12), open: 0.42, fan: vec![(0.0, 1.5), (0.18, 0.9), (0.28, 1.15), (0.38, 0.85), (0.48, 0.62), (0.60, 0.95), (0.75, 1.6), (1.0, 1.1)], hue: (0.60, 0.0) }.build());
+    // 奥で交わって、右上へのびていく帯
+    let turns = [(0.0, 4.0), (1.0, -6.0), (2.0, 2.0), (3.0, 10.0), (3.8, 28.0), (4.6, 42.0), (5.3, 20.0), (6.0, -12.0), (7.0, -8.0), (8.0, 10.0)];
+    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, 8.0), 5.6 / 8.0, (2.25, 0.16)), count: 11, pitch: 0.036, long: 0.62, near: 0.60, lean: (0.03, -0.05), open: 0.30, fan: vec![(0.0, 1.6), (0.5, 1.3), (0.7, 0.8), (0.85, 1.5), (1.0, 1.2)], hue: (-0.4, 0.80) }.build());
+    // いちばん手前。下に画面があるときに見える
+    let turns = [(0.0, 4.0), (1.2, 10.0), (2.4, 14.0), (3.4, 6.0), (4.3, -14.0), (5.1, 4.0), (5.9, 21.0), (6.7, 12.0), (7.7, -8.0), (8.9, 4.0)];
+    v.extend(Bundle { line: place(draw((0.0, 0.0), &turns, 8.9), 4.7 / 8.9, (0.62, 1.40)), count: 10, pitch: 0.044, long: 0.50, near: -0.25, lean: (0.04, -0.08), open: 0.30, fan: vec![(0.0, 1.3), (0.38, 0.9), (0.55, 0.75), (0.72, 1.5), (1.0, 1.2)], hue: (0.1, 0.7) }.build());
     v
 }
 

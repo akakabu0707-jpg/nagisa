@@ -178,7 +178,7 @@ fn paint(h: Hour) -> Result<usize, String> {
             if !(200..=8000).contains(&ww) || !(200..=8000).contains(&hh) {
                 continue;
             }
-            let p = conf::dir().join(format!("wall-fold-{name}-{ww}x{hh}-{}-{}.jpg", r.left, r.top));
+            let p = conf::dir().join(format!("wall-arc-{name}-{ww}x{hh}-{}-{}.jpg", r.left, r.top));
             if !p.exists() {
                 let v = sea::paint(h, (r.left, r.top), (ww as u32, hh as u32), tall);
                 let mut b = vec![];

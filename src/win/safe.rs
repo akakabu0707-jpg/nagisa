@@ -144,13 +144,23 @@ pub fn start_guard_step(main: &str) {
 pub struct Pulse {
     last: u64,
     still: u32,
+    at: Instant,
 }
 impl Pulse {
     pub fn new() -> Pulse {
-        Pulse { last: 0, still: 0 }
+        Pulse { last: 0, still: 0, at: Instant::now() }
     }
     /// 印が変わらなかった回数
     pub fn look(&mut self, beat: u64) -> u32 {
+        self.look_at(beat, Instant::now())
+    }
+    /// メニューを開いている間にたまった合図が、閉じたあと一気に来ることがある。
+    /// 続けて呼ばれた分は数えないで、本当に時間がたった分だけ数える
+    fn look_at(&mut self, beat: u64, now: Instant) -> u32 {
+        if beat == self.last && now.saturating_duration_since(self.at) < Duration::from_millis(400) {
+            return self.still;
+        }
+        self.at = now;
         self.still = if beat != self.last { 0 } else { self.still.saturating_add(1) };
         self.last = beat;
         self.still
@@ -224,5 +234,22 @@ pub fn guard(main: u32) {
         if matches!(why, "クラッシュ" | "フリーズ") {
             super::say(&format!("なぎさが{why}したので、元のタスクバーに戻しました。\nPCはこのまま普通に使えます。\n\n次になぎさを開くと、お試しモードで始まります。"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn burst_is_not_a_stop() {
+        let mut p = Pulse::new();
+        let t = Instant::now() + Duration::from_secs(1);
+        p.look_at(5, t);
+        for _ in 0..100 {
+            assert!(p.look_at(5, t + Duration::from_millis(3)) < 2);
+        }
+        // 本当に止まったときは、これまでと同じ速さで気づく
+        let n = (1..=9).map(|i| p.look_at(5, t + Duration::from_millis(500 * i))).last();
+        assert_eq!(n, Some(9));
     }
 }
