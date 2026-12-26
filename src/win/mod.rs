@@ -3,6 +3,8 @@ mod apps;
 mod conf;
 mod desk;
 mod feeds;
+mod live;
+mod peep;
 mod safe;
 mod sound;
 mod winkey;
@@ -178,6 +180,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     }
                     safe::show();
                     conf::set_running(false);
+                    live::fine();
                 }
             }
             _ => {
@@ -237,6 +240,10 @@ impl Drop for Screen {
 struct Pane {
     hwnd: HWND,
     band: HWND,
+    /// 下に敷いた、後ろの窓が透けるガラス
+    sheets: live::Sheets,
+    low: Spring,
+    peeping: bool,
     ui: Ui,
     map: tiny_skia::Pixmap,
     screen: Screen,
@@ -301,6 +308,15 @@ struct Bar {
     want: Sender<String>,
     desk: Sender<desk::Ask>,
     news: Receiver<News>,
+    live: Option<live::Live>,
+    peep: peep::Peep,
+    /// カーソルが乗っているアイコン（画面、アプリ、いつから）
+    hover: Option<(usize, String, Instant)>,
+    /// プレビューから離れた時刻
+    gone: Option<Instant>,
+    /// 押したばかりのアイコン。離れるまで、プレビューを開き直さない
+    calm: Option<String>,
+    born: Instant,
     backs: Vec<((i32, i32, i32, i32), Rc<crate::glass::Back>)>,
     /// 見張り役の返事を待っている
     arming: Option<(Instant, u64)>,
@@ -372,7 +388,7 @@ impl Pane {
             ui.lively = lively;
             ui.sync(apps);
             Some(Pane {
-                hwnd, band, ui, m,
+                hwnd, band, ui, m, sheets: Default::default(), low: Spring::default(), peeping: false,
                 map: tiny_skia::Pixmap::new(w as u32, h as u32)?,
                 screen: Screen::new(w, h)?,
                 foot: Spring::at(m.work.bottom as f32),
@@ -533,6 +549,7 @@ impl Bar {
 
     // ---- 大きいカード ----
     fn show_card(&mut self, n: usize, c: Card) {
+        self.unpeek();
         if self.confirm.is_some() {
             return;
         }
@@ -917,6 +934,7 @@ impl Bar {
         let mut c = [0u16; 64];
         let n = unsafe { GetClassNameW(f, &mut c) } as usize;
         let shell = matches!(String::from_utf16_lossy(&c[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | "NagisaBar" | "NagisaPane" | "NagisaBand");
+        let mut gone = false;
         for p in &mut self.panes {
             let full = p.desk.as_ref().is_some_and(|d| d.full) || !f.is_invalid() && !shell && apps::covers(f, &p.m.mon);
             // 確認の途中では隠れない。押すボタンが見えなくなってしまう
@@ -926,27 +944,34 @@ impl Bar {
                 unsafe {
                     let _ = ShowWindow(p.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     if full {
+                        p.sheets.hide();
                         let _ = ShowWindow(p.band, SW_HIDE);
                         p.band_at = Default::default();
                     }
                 }
                 p.dirty = true;
+                gone |= full && matches!(p.card, Some(Card::Windows(_)));
             }
+        }
+        if gone {
+            self.unpeek();
         }
     }
     fn raise(&self) {
-        if self.panes.iter().any(|p| big(&p.card)) {
+        if self.panes.iter().any(|p| big(&p.card) || matches!(p.card, Some(Card::Windows(_)))) {
             return;
         }
         for p in self.panes.iter().filter(|p| !p.full) {
             unsafe {
                 let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                 let _ = SetWindowPos(p.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, f);
+                p.sheets.raise(p.hwnd);
                 let _ = SetWindowPos(p.band, Some(p.hwnd), 0, 0, 0, 0, f);
             }
         }
     }
     fn draw(&mut self, dt: f32) {
+        let mut broken = false;
         for p in self.panes.iter_mut().filter(|p| (p.dirty || p.busy) && !p.full) {
             p.stretch();
             let dt2 = if self.lively { dt } else { 10.0 };
@@ -955,19 +980,36 @@ impl Bar {
             moving |= p.draw_band(dt2, tucked);
             self.model.card = p.card.clone();
             let mon = p.m.mon;
+            // 帯が出ている間は、帯の色になじませる
+            let live = self.live.is_some();
+            p.low.to = (live && p.fade.to == 0.0 && p.fade.x < 0.05 && !tucked && p.desk.as_ref().is_some_and(|d| d.low)) as u8 as f32;
+            moving |= p.low.step(dt2, 14.0, 0.01);
             let back = self.backs.iter().find(|b| b.0 == (mon.left, mon.top, mon.right, mon.bottom)).map(|b| b.1.clone());
             self.text.behind = back.map(|b| crate::glass::Behind {
                 back: b,
                 at: (((mon.right - mon.left - p.screen.size.0) / 2) as f32, p.foot.to - mon.top as f32 - p.screen.size.1 as f32),
                 tone: p.tone,
                 fade: p.fade.x,
+                low: p.low.x,
+                high: live as u8 as f32,
             });
             p.busy = p.ui.frame(&self.model, p.mouse, dt, &mut p.map, &mut self.text, p.m.scale) | moving;
             p.dirty = false;
             let (w, h) = p.screen.size;
             let m = p.m.mon;
             let x = m.left + (m.right - m.left - w) / 2;
-            let ok = p.screen.send(p.hwnd, &p.map, (x, p.foot.x.round() as i32 - h));
+            let at = (x, p.foot.x.round() as i32 - h);
+            let ok = p.screen.send(p.hwnd, &p.map, at);
+            if let Some(l) = &self.live {
+                if let Err(e) = p.sheets.lay(l, &self.text.clear, at, p.hwnd) {
+                    conf::log(&format!("窓を透かすガラスをやめました: {e}"));
+                    broken = true;
+                }
+            }
+            if matches!(p.card, Some(Card::Windows(_))) || p.peeping {
+                p.peeping = !p.ui.views.is_empty();
+                self.peep.show(&p.ui.views, at);
+            }
             self.bad = if ok { 0 } else { self.bad + 1 };
             unsafe {
                 if !IsWindowVisible(p.hwnd).as_bool() {
@@ -981,6 +1023,118 @@ impl Bar {
             }
         }
         self.put_host();
+        if broken {
+            self.no_live();
+        }
+    }
+    fn no_live(&mut self) {
+        self.panes.iter_mut().for_each(|p| {
+            p.sheets = Default::default();
+            p.low = Spring::default();
+        });
+        self.live = None;
+        live::fine();
+        self.all_dirty();
+    }
+
+    // ---- 窓のプレビュー ----
+    fn peeking_at(&self) -> Option<(usize, String)> {
+        self.panes.iter().enumerate().find_map(|(i, p)| if let Some(Card::Windows(id)) = &p.card { Some((i, id.clone())) } else { None })
+    }
+    fn unpeek(&mut self) {
+        self.gone = None;
+        for p in self.panes.iter_mut().filter(|p| matches!(p.card, Some(Card::Windows(_)))) {
+            p.card = None;
+            p.dirty = true;
+        }
+        self.peep.show(&[], (0, 0));
+    }
+    fn peek_at(&mut self, n: usize, id: String) {
+        if self.confirm.is_some() || self.panes[n].full {
+            return;
+        }
+        self.unpeek();
+        self.panes[n].card = Some(Card::Windows(id));
+        self.panes[n].dirty = true;
+        self.views();
+    }
+    /// 窓が増えた、閉じた、名前が変わった、などを反映する
+    fn views(&mut self) {
+        let Some((n, id)) = self.peeking_at() else { return };
+        let f = front().0 as isize;
+        let v: Vec<ui::View> = self.info(&id).map(|i| i.windows).unwrap_or_default().into_iter().filter(|w| unsafe { IsWindow(Some(HWND(w.hwnd as _))).as_bool() }).map(|w| ui::View {
+            front: w.hwnd == f,
+            small: unsafe { IsIconic(HWND(w.hwnd as _)).as_bool() },
+            hwnd: w.hwnd,
+            title: w.title,
+        }).collect();
+        if v.is_empty() {
+            return self.unpeek();
+        }
+        if v != self.model.views {
+            self.model.views = v;
+            self.panes[n].dirty = true;
+        }
+    }
+    /// アイコンに少し乗せていると開き、離れると閉じる。待っている間は true
+    fn hovering(&mut self) -> bool {
+        let open = self.peeking_at();
+        if open.is_some() || self.hover.is_some() {
+            // 「離れた」の知らせは遅れることがあるので、今の場所を直接見る
+            let mut c = POINT::default();
+            if unsafe { GetCursorPos(&mut c) }.is_ok() {
+                for p in &mut self.panes {
+                    let (w, h) = p.screen.size;
+                    let x = c.x - (p.m.mon.left + (p.m.mon.right - p.m.mon.left - w) / 2);
+                    let y = c.y - (p.foot.x.round() as i32 - h);
+                    let at = ((0..w).contains(&x) && (0..h).contains(&y)).then(|| (x as f32 / p.m.scale, y as f32 / p.m.scale));
+                    if p.mouse.is_some() && at.is_none_or(|q| p.ui.hit(q).is_none()) {
+                        p.mouse = None;
+                        p.away = Instant::now();
+                        p.dirty = true;
+                    }
+                }
+            }
+        }
+        let on = self.panes.iter().enumerate().find_map(|(i, p)| match p.at() {
+            Some(Hit::App(id)) if p.down.is_none() => Some((i, id)),
+            _ => None,
+        }).filter(|(_, id)| self.infos.iter().any(|i| i.id == *id && !i.windows.is_empty()));
+        if self.calm.is_some() && self.calm.as_ref() != on.as_ref().map(|o| &o.1) {
+            self.calm = None;
+        }
+        // ほかのカードを出している間は、邪魔をしない
+        let free = self.confirm.is_none() && self.drag.is_none() && self.panes.iter().all(|p| matches!(p.card, None | Some(Card::Windows(_) | Card::Notice(..))));
+        let on = on.filter(|o| free && self.calm.as_ref() != Some(&o.1));
+        match (&on, &self.hover) {
+            (Some(a), Some(b)) if (a.0, &a.1) == (b.0, &b.1) => {}
+            (Some(a), _) => self.hover = Some((a.0, a.1.clone(), Instant::now())),
+            (None, _) => self.hover = None,
+        }
+        if let Some((n, id, t)) = self.hover.clone() {
+            let same = open.as_ref().is_some_and(|o| (o.0, &o.1) == (n, &id));
+            if same {
+                self.gone = None;
+                return false;
+            }
+            if t.elapsed() < Duration::from_millis(if open.is_some() { 70 } else { 380 }) {
+                return true;
+            }
+            self.peek_at(n, id);
+            return false;
+        }
+        let Some((n, id)) = open else { return false };
+        let p = &self.panes[n];
+        let stay = p.mouse.is_some_and(|m| p.ui.sill.is_some_and(|r| r.grow(8.0).has(m))) || matches!(p.at(), Some(Hit::App(i)) if i == id);
+        if stay {
+            self.gone = None;
+            return false;
+        }
+        if self.gone.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(280) {
+            self.unpeek();
+            return false;
+        }
+        true
     }
 
     // ---- 中身 ----
@@ -996,6 +1150,7 @@ impl Bar {
             alert: i.windows.iter().any(|w| self.alerts.contains(&w.hwnd)),
         }).collect();
         let same = v.len() == self.model.apps.len() && v.iter().zip(&self.model.apps).all(|(a, b)| a.id == b.id && a.open.min(1) == b.open.min(1) && a.active == b.active && a.alert == b.alert && a.icon.is_some() == b.icon.is_some());
+        self.views();
         if !same {
             self.panes.iter_mut().for_each(|p| p.ui.sync(&v));
             self.model.apps = v;
@@ -1053,6 +1208,7 @@ impl Bar {
                     if d != self.desks {
                         self.desks = d;
                         self.place();
+                        self.all_dirty();
                         self.full();
                     }
                 }
@@ -1205,18 +1361,31 @@ impl Bar {
             Hit::Month(0) => self.panes[n].ui.month = 0,
             Hit::Month(d) => self.panes[n].ui.month += d,
             Hit::Stats => apps::open("taskmgr.exe"),
+            Hit::Window(h) => {
+                self.unpeek();
+                apps::toggle(h, false);
+            }
+            Hit::Shut(h) => unsafe {
+                let _ = PostMessageW(Some(HWND(h as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
             Hit::App(id) => {
                 self.close_card(false);
+                let many = self.info(&id).is_some_and(|i| i.windows.len() > 1);
+                if many {
+                    // どの窓にするかを、プレビューから選んでもらう
+                    if self.peeking_at() != Some((n, id.clone())) {
+                        self.peek_at(n, id);
+                    }
+                    return self.all_dirty();
+                }
+                self.unpeek();
+                self.hover = None;
+                self.calm = Some(id.clone());
                 if let Some(i) = self.info(&id) {
                     match &i.windows[..] {
                         [] => self.launch(&i),
                         [w] => apps::toggle(w.hwnd, front().0 as isize == w.hwnd),
-                        many => {
-                            let v: Vec<_> = many.iter().map(|w| (short(&w.title), false, true)).collect();
-                            if let Some(k) = self.menu(n, &v) {
-                                apps::toggle(many[k].hwnd, false);
-                            }
-                        }
+                        _ => {}
                     }
                 }
             }
@@ -1305,6 +1474,12 @@ impl Bar {
         let _ = self.desk.send(ask);
     }
     fn right(&mut self, at: usize, h: Hit) {
+        self.unpeek();
+        self.hover = None;
+        if let Hit::App(id) = &h {
+            self.calm = Some(id.clone());
+        }
+        let h = if matches!(h, Hit::Window(_) | Hit::Shut(_)) { return } else { h };
         if self.confirm.is_some() {
             return;
         }
@@ -1347,6 +1522,7 @@ impl Bar {
             (if auto && blocked() { "PCを起動したら自動で始める（Windows側でオフ。押すと設定を開く）" } else { "PCを起動したら自動で始める" }.into(), auto && !blocked(), sure || auto),
             ("Windowsキーでも、なぎさのスタートを開く".into(), self.conf.winkey, true),
             ("ガラスの質感".into(), !self.conf.noglass, true),
+            ("後ろの窓もガラスに透かす".into(), self.live.is_some(), !self.conf.noglass),
             line(),
             ("タスクマネージャー".into(), false, true),
             ("Windowsの設定".into(), false, true),
@@ -1374,30 +1550,46 @@ impl Bar {
                 self.conf.noglass = !self.conf.noglass;
                 self.conf.save();
                 let _ = self.desk.send(desk::Ask::Glass(!self.conf.noglass));
+                self.no_live();
+                if !self.conf.noglass && !self.conf.nolive {
+                    self.live = live::Live::new();
+                }
             }
-            Some(5) => apps::open("taskmgr.exe"),
-            Some(6) => apps::open("ms-settings:"),
-            Some(10) => {
+            Some(4) => {
+                self.conf.nolive = self.live.is_some();
+                self.conf.save();
+                self.no_live();
+                if !self.conf.nolive {
+                    self.live = live::Live::new();
+                    self.born = Instant::now();
+                    if self.live.is_none() {
+                        self.notice("後ろの窓は透かせませんでした", "壁紙のガラスのまま使えます。理由は、右クリック →「記録を開く」にあります");
+                    }
+                }
+            }
+            Some(6) => apps::open("taskmgr.exe"),
+            Some(7) => apps::open("ms-settings:"),
+            Some(11) => {
                 conf::log("安全テスト：クラッシュ");
                 unsafe {
                     let _ = TerminateProcess(GetCurrentProcess(), 0xdead);
                 }
             }
-            Some(11) => {
+            Some(12) => {
                 conf::log("安全テスト：フリーズ");
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
-            Some(12) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
-            Some(13) => {
+            Some(13) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
+            Some(14) => {
                 if let Some(u) = updater() {
                     conf::log("アップデートを始めます");
                     apps::open(&u.to_string_lossy());
                 }
             }
-            Some(15) => self.quit = true,
-            Some(8) => self.desktop(at),
+            Some(16) => self.quit = true,
+            Some(9) => self.desktop(at),
             _ => {}
         }
     }
@@ -1478,6 +1670,9 @@ impl Bar {
                 }
             }
             Ev::Middle(h) => {
+                if let Some(Hit::Window(w)) = self.pane(h).and_then(|n| self.panes[n].at()) {
+                    self.click(0, Hit::Shut(w));
+                }
                 if let Some(Hit::App(id)) = self.pane(h).and_then(|n| self.panes[n].at()) {
                     if let Some(i) = self.info(&id) {
                         self.launch(&i);
@@ -1524,6 +1719,9 @@ impl Bar {
                         p.card = None;
                         p.dirty = true;
                     }
+                }
+                if self.live.is_some() && self.born.elapsed().as_secs() == 30 {
+                    live::fine();
                 }
                 self.watch();
                 self.place();
@@ -1596,6 +1794,7 @@ impl Bar {
             }
             self.receive();
             self.hold();
+            let waiting = self.hovering();
             let busy = |b: &Bar| b.panes.iter().any(|p| p.busy && !p.full);
             if self.panes.iter().any(|p| (p.dirty || p.busy) && !p.full) && !self.quit {
                 let t = Instant::now();
@@ -1615,7 +1814,7 @@ impl Bar {
                 }
             }
             unsafe {
-                MsgWaitForMultipleObjectsEx(None, if self.grab.is_some() || self.soon.is_some() { 30 } else { 1000 }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                MsgWaitForMultipleObjectsEx(None, if self.grab.is_some() || self.soon.is_some() || waiting { 30 } else { 1000 }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
         winkey::set(false, self.hwnd);
@@ -1623,6 +1822,7 @@ impl Bar {
         if let Some(s) = safe::shared() {
             s.clean.store(std::process::id(), SeqCst);
         }
+        live::fine();
         conf::log("終了しました");
         // 見張り役も戻してくれるが、自分でも確かめてから終わる
         safe::restore_surely(Duration::from_secs(4));
@@ -1838,7 +2038,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             panes: vec![],
             lively: on.as_bool(),
             text: Type::new(fonts),
-            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 1, 1) },
+            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 1, 1), views: vec![] },
             infos: vec![],
             desks: vec![],
             icons: HashMap::new(),
@@ -1866,6 +2066,12 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             asked: Default::default(),
             voices: HashMap::new(),
             news,
+            live: None,
+            peep: Default::default(),
+            hover: None,
+            gone: None,
+            calm: None,
+            born: Instant::now(),
             backs: vec![],
             arming: None,
             auto: go.then(|| Instant::now() + Duration::from_secs(if auto { 5 } else { 1 })),
@@ -1876,6 +2082,10 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             hides: 0,
             quit: false,
         };
+        peep::Peep::class();
+        if !b.conf.noglass && !b.conf.nolive {
+            b.live = live::Live::new();
+        }
         b.clock();
         b.place();
         if b.panes.is_empty() {

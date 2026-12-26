@@ -80,6 +80,8 @@ pub enum Card {
     Mixer,
     Calendar,
     Start,
+    /// アプリの窓のプレビュー
+    Windows(String),
     /// 残り秒数
     Confirm(u32),
     Notice(String, String),
@@ -107,9 +109,23 @@ pub struct Model {
     /// 元のタスクバーを一時的に出しているか
     pub peeking: bool,
     pub card: Option<Card>,
+    /// プレビューに出す窓
+    pub views: Vec<View>,
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct View {
+    pub hwnd: isize,
+    pub title: String,
+    /// いま使っている窓
+    pub front: bool,
+    /// 最小化されている
+    pub small: bool,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Hit {
+    /// プレビューの窓を選ぶ、閉じる
+    Window(isize),
+    Shut(isize),
     Start,
     App(String),
     Media,
@@ -206,6 +222,10 @@ pub struct Ui {
     pub month: i32,
     /// 絵がまだないので、取ってきてほしいアプリ
     pub need: Vec<String>,
+    /// 窓を映す場所（ピクセル）
+    pub views: Vec<(isize, Box4)>,
+    /// 開いているプレビューのカード
+    pub sill: Option<Box4>,
     /// 検索の文字を打つ場所
     pub field: Option<Box4>,
 }
@@ -232,7 +252,7 @@ fn clock(s: f32) -> String {
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None }
+        Ui { slots: vec![], mag: Spring::default(), last: 0.0, dock: (0.0, 0.0), media_w: Spring::default(), show_media: None, card: None, card_t: Spring::default(), hits: vec![], lively: true, tall: TALL, lift: None, rows: vec![], boxes: vec![], dt: 0.0, slid: false, roll: Spring::default(), roll_most: 0.0, room: 100.0, month: 0, need: vec![], field: None, views: vec![], sill: None }
     }
     pub fn sync(&mut self, apps: &[App]) {
         let first = self.slots.is_empty();
@@ -286,6 +306,9 @@ impl Ui {
         map.fill(tiny_skia::Color::TRANSPARENT);
         self.hits.clear();
         self.need.clear();
+        self.views.clear();
+        self.sill = None;
+        text.clear.clear();
         self.field = None;
         self.boxes.clear();
         (self.dt, self.slid) = (dt, false);
@@ -599,6 +622,7 @@ impl Ui {
                 Card::Mixer => self.mixer(&mut c, m, mouse, (vol_x, low), wide),
                 Card::Calendar => self.calendar(&mut c, m, mouse, (clock_x, low), wide),
                 Card::Start => self.start(&mut c, m, mouse, (dock.x + dock.w / 2.0, low), wide),
+                Card::Windows(id) => self.windows(&mut c, m, &id, mouse, (low, wide, t)),
                 Card::Confirm(left) => {
                     let r = b(wide / 2.0 - 220.0, low - 118.0, 440.0, 118.0);
                     plate(&mut c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
@@ -630,6 +654,70 @@ impl Ui {
             }
         }
         busy | self.slid
+    }
+
+    /// 窓のプレビュー。映像そのものは、上に重ねた窓にWindowsが映す
+    fn windows(&mut self, c: &mut Canvas, m: &Model, id: &str, mouse: Option<(f32, f32)>, (low, wide, t): (f32, f32, f32)) {
+        let Some(mid) = self.hits.iter().find(|(_, h)| matches!(h, Hit::App(i) if i == id)).map(|(r, _)| r.mid().0) else { return };
+        let icon = self.slots.iter().find(|s| s.app.id == id).and_then(|s| s.app.icon.clone());
+        let (pad, gap, head) = (10.0, 8.0, 32.0);
+        let most = ((wide - 40.0) / 128.0).floor().max(1.0) as usize;
+        let n = m.views.len().min(most);
+        if n == 0 {
+            return;
+        }
+        let w = ((wide - 40.0 - pad * 2.0 - gap * (n as f32 - 1.0)) / n as f32).min(216.0);
+        let h = (w * 0.5625).round();
+        let all = pad * 2.0 + w * n as f32 + gap * (n as f32 - 1.0);
+        let r = b((mid - all / 2.0).clamp(10.0, (wide - all - 10.0).max(10.0)), low - h - head - pad - 4.0, all, h + head + pad + 4.0);
+        plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
+        self.hits.push((r, Hit::Bar));
+        self.sill = Some(r);
+        for (i, v) in m.views.iter().take(n).enumerate() {
+            let x = r.x + pad + i as f32 * (w + gap);
+            let tile = b(x - 4.0, r.y + 4.0, w + 8.0, r.h - 8.0);
+            let on = mouse.is_some_and(|p| tile.has(p));
+            if on || v.front {
+                c.fill(tile, 14.0, WHITE.a(if on { 0.14 } else { 0.06 }));
+            }
+            self.hits.push((tile, Hit::Window(v.hwnd)));
+            let y = r.y + 4.0 + head / 2.0;
+            if let Some(a) = &icon {
+                c.art(a, b(x + 4.0, y - 8.0, 16.0, 16.0), 0.0);
+            }
+            let s = c.text.fit(&v.title, 12.0 * c.s, v.front, (w - 56.0) * c.s);
+            c.write(&s, x + 26.0, y, 12.0, v.front, if on || v.front { TEXT } else { SOFT });
+            // 閉じる
+            let z = b(x + w - 24.0, y - 11.0, 22.0, 22.0);
+            let hot = mouse.is_some_and(|p| z.has(p));
+            if on {
+                if hot {
+                    c.fill(z, 7.0, Ink(0xe0, 0x4a, 0x4a, 0.95));
+                }
+                let (mx, my) = z.mid();
+                let ink = if hot { WHITE } else { SOFT };
+                c.line(&[(mx - 4.0, my - 4.0), (mx + 4.0, my + 4.0)], 1.6, ink);
+                c.line(&[(mx - 4.0, my + 4.0), (mx + 4.0, my - 4.0)], 1.6, ink);
+            }
+            self.hits.push((z, Hit::Shut(v.hwnd)));
+            let q = b(x, r.y + 4.0 + head, w, h);
+            c.fill(q, 8.0, Ink(0, 0, 0, 0.28));
+            if v.small || cfg!(not(windows)) {
+                // しまってある窓は映せないことが多いので、アイコンで示す
+                if let Some(a) = &icon {
+                    c.art(a, b(q.mid().0 - 18.0, q.mid().1 - 26.0, 36.0, 36.0), 0.0);
+                }
+                let s = "最小化中";
+                let sw = c.text.width(s, 11.0 * c.s, false) / c.s;
+                c.write(s, q.mid().0 - sw / 2.0, q.mid().1 + 26.0, 11.0, false, SOFT);
+            } else if t > 0.75 && m.card.is_some() {
+                let k = c.s;
+                self.views.push((v.hwnd, b(q.x * k, q.y * k, q.w * k, q.h * k)));
+            }
+            if v.front {
+                c.fill(b(q.mid().0 - 9.0, r.y + r.h - 6.5, 18.0, 3.0), 1.5, MAIN);
+            }
+        }
     }
 
     fn mixer(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {

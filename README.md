@@ -1,4 +1,4 @@
-# なぎさ 0.5
+# なぎさ 0.6
 
 Windows 11用のタスクバー。元のタスクバーは「隠す」だけで、Windowsの設定は変えません。
 
@@ -36,6 +36,8 @@ Shiftを押しながら開くと、必ずお試し（元のタスクバーを残
 | `src/win/apps.rs` | 開いている窓とアイコン |
 | `src/win/feeds.rs` | 再生中の曲、CPU・GPU・メモリ |
 | `src/win/sound.rs` | 出口とアプリごとの音量 |
+| `src/win/live.rs` | 後ろの窓が透けるガラス（ぼかすのはWindows自身） |
+| `src/win/peep.rs` | 窓のプレビュー（映すのはWindows自身） |
 | `src/win/winkey.rs` | Windowsキー（入れたときだけ動く） |
 | `src/mix.rs` | 出口ごとのアプリの一覧をそろえる計算 |
 | `src/win/desk.rs` | アイコンの番人と、背景 |

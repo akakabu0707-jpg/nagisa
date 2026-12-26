@@ -1,6 +1,6 @@
 [package]
 name = "nagisa"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "なぎさ - 必ず元に戻せる、Windows 11用のタスクバー"
 
@@ -12,7 +12,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
-  "Media_Control", "Storage_Streams", "Foundation", "Foundation_Collections",
+  "Media_Control", "System", "UI_Composition", "UI_Composition_Desktop", "Win32_System_WinRT_Composition", "Storage_Streams", "Foundation", "Foundation_Collections",
   "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints",
   "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
   "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_SystemServices", "Win32_Devices_FunctionDiscovery", "Win32_Devices_Properties", "Win32_System_Power", "Win32_System_Shutdown", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading",
@@ -20,6 +20,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_Storage_EnhancedStorage",
 ] }
 windows-core = "0.62"
+windows-numerics = "0.3"
 
 [profile.release]
 opt-level = 3

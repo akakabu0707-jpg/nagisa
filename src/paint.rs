@@ -62,11 +62,13 @@ pub struct Type {
     /// 描いたガラス。最後に使った順番も覚えておく
     panes: Vec<(PaneKey, u64, Pixmap)>,
     turn: u64,
+    /// 後ろの窓を透かすところ。場所と、角の丸みと、濃さ（ピクセル）
+    pub clear: Vec<(Box4, f32, f32)>,
 }
-type PaneKey = ((u64, [u8; 3], u8), [i32; 4], [u8; 4], bool);
+type PaneKey = ((u64, [u8; 3], u8), [i32; 4], [u8; 4], bool, u8);
 impl Type {
     pub fn new(sets: [&[&str]; 2]) -> Type {
-        let mut t = Type { fonts: vec![], heavy: vec![], normal: vec![], cache: HashMap::new(), plates: vec![], behind: None, panes: vec![], turn: 0 };
+        let mut t = Type { fonts: vec![], heavy: vec![], normal: vec![], cache: HashMap::new(), plates: vec![], behind: None, panes: vec![], turn: 0, clear: vec![] };
         for (i, set) in sets.iter().enumerate() {
             for path in *set {
                 let (file, index) = path.split_once('#').unwrap_or((path, "0"));
@@ -213,9 +215,13 @@ impl Canvas<'_> {
         if q.w < 2.0 || q.h < 2.0 {
             return true;
         }
+        let through = h.through(big);
+        if through > 0.0 && self.alpha > 0.0 {
+            self.text.clear.push((q, round * s, (through * self.alpha).clamp(0.0, 1.0)));
+        }
         // カードは開くときに少し動くので、高さの違いでは描き直さない
         let y = if big { 0 } else { (h.at.1 + q.y) as i32 };
-        let key: PaneKey = (h.key(), [(h.at.0 + q.x) as i32, y, q.w as i32, q.h as i32], [ink.0, ink.1, ink.2, (ink.3 * 255.0) as u8], big);
+        let key: PaneKey = (h.key(), [(h.at.0 + q.x) as i32, y, q.w as i32, q.h as i32], [ink.0, ink.1, ink.2, (ink.3 * 255.0) as u8], big, (through * 24.0).round() as u8);
         self.text.turn += 1;
         let turn = self.text.turn;
         let at = match self.text.panes.iter().position(|p| p.0 == key) {
@@ -240,7 +246,9 @@ impl Canvas<'_> {
     pub fn plate(&mut self, r: Box4, round: f32, ink: Ink) {
         let s = self.s;
         let pad = 14.0;
-        let key = ((r.w * s).round() as u32, (r.h * s).round() as u32, [ink.0, ink.1, ink.2], s.to_bits());
+        // 後ろが透けるときは、下地を塗らずに影だけにする
+        let clear = self.text.behind.as_ref().is_some_and(|h| h.through(true) > 0.0);
+        let key = ((r.w * s).round() as u32, (r.h * s).round() as u32, [ink.0, ink.1, ink.2], s.to_bits() ^ clear as u32);
         let at = match self.text.plates.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
@@ -251,8 +259,16 @@ impl Canvas<'_> {
                     for (d, a) in [(10.0, 0.025), (6.0, 0.04), (3.0, 0.07), (1.0, 0.1)] {
                         c.fill(b(q.x, q.y + 3.0, q.w, q.h).grow(d), round + d, Ink(0, 0, 0, a));
                     }
-                    c.fill(q, round, ink);
-                    c.edge(q, round, 1.0, Ink(255, 255, 255, 0.12));
+                    if clear {
+                        // 影も、カードの下になるところは抜いておく
+                        if let Some(p) = round_path(q, round) {
+                            let t = c.t();
+                            c.map.fill_path(&p, &Paint { anti_alias: true, blend_mode: BlendMode::Clear, ..Default::default() }, FillRule::Winding, t, None);
+                        }
+                    } else {
+                        c.fill(q, round, ink);
+                        c.edge(q, round, 1.0, Ink(255, 255, 255, 0.12));
+                    }
                 }
                 if self.text.plates.len() >= 6 {
                     self.text.plates.remove(0);

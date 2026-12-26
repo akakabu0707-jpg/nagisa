@@ -49,6 +49,8 @@ pub struct Conf {
     pub noicons: bool,
     /// ガラスの質感を使わない
     pub noglass: bool,
+    /// 後ろの窓を透かさない（壁紙だけのガラスにする）
+    pub nolive: bool,
 }
 impl Conf {
     pub fn load() -> Conf {
@@ -58,6 +60,8 @@ impl Conf {
                 c.confirmed = v.into();
             } else if l == "noicons=1" {
                 c.noicons = true;
+            } else if l == "nolive=1" {
+                c.nolive = true;
             } else if l == "noglass=1" {
                 c.noglass = true;
             } else if l == "winkey=1" {
@@ -89,6 +93,9 @@ impl Conf {
         let mut s = format!("confirmed={}\n", self.confirmed);
         if self.noicons {
             s += "noicons=1\n";
+        }
+        if self.nolive {
+            s += "nolive=1\n";
         }
         if self.noglass {
             s += "noglass=1\n";

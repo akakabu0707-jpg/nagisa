@@ -121,9 +121,16 @@ pub struct Behind {
     /// 最大化した窓とつなぐ帯の色と、濃さ
     pub tone: [f32; 3],
     pub fade: f32,
+    /// 島の後ろの窓を透かす量。0なら壁紙のガラス、1なら下に敷いた窓のガラスに任せる
+    pub low: f32,
+    /// カードのほう
+    pub high: f32,
 }
 impl Behind {
     /// 同じ見た目になるかどうかの印
+    pub fn through(&self, big: bool) -> f32 {
+        if big { self.high } else { self.low }.clamp(0.0, 1.0)
+    }
     pub fn key(&self) -> (u64, [u8; 3], u8) {
         let f = (self.fade.clamp(0.0, 1.0) * 24.0).round() as u8;
         (self.back.id, if f == 0 { [0; 3] } else { self.tone.map(|x| x as u8) }, f)
@@ -140,6 +147,9 @@ impl Behind {
         let amount = if big { 0.58 } else if ink.3 > 0.99 { 0.72 } else { 0.42 };
         let most = if big { 0.055 } else { 0.10 };
         let fade = if big { 0.0 } else { self.fade.clamp(0.0, 1.0) };
+        let through = self.through(big);
+        // 下に敷いたガラスの上に、この濃さで色を重ねる
+        let veil = if big { 0.68 } else if ink.3 > 0.99 { 0.80 } else { 0.62 };
         let tint = [ink.0 as f32, ink.1 as f32, ink.2 as f32];
         let lin = |c: C| (0.2126 * (c[0] / 255.0).powf(2.2)) + 0.7152 * (c[1] / 255.0).powf(2.2) + 0.0722 * (c[2] / 255.0).powf(2.2);
         let ww = w as usize;
@@ -186,8 +196,11 @@ impl Behind {
             let white = (sheen + glow + line).min(0.8);
             // ごく細かい粒で、色の段を消す
             let g = ((i as u32).wrapping_mul(0x9e37_79b1).rotate_left(13).wrapping_mul(0x85eb_ca77) >> 24) as f32 / 255.0 - 0.5;
-            let v = c.map(|v| ((v + (255.0 - v) * white + g * 1.6).clamp(0.0, 255.0) * cover) as u8);
-            let a = (cover * 255.0) as u8;
+            let c = std::array::from_fn::<f32, 3, _>(|k| c[k] + (tint[k] - c[k]) * through);
+            let body = 1.0 - (1.0 - veil) * through;
+            let whole = body + (1.0 - body) * white;
+            let v = c.map(|v| ((v * body * (1.0 - white) + 255.0 * white + g * 1.6).clamp(0.0, 255.0) * cover) as u8);
+            let a = (whole * cover * 255.0).round() as u8;
             *out = tiny_skia::PremultipliedColorU8::from_rgba(v[0].min(a), v[1].min(a), v[2].min(a), a)?;
         }
         Some(m)

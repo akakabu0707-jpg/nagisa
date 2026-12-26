@@ -4,7 +4,7 @@ use crate::paint::Art;
 use std::collections::HashMap;
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::*;
@@ -44,6 +44,8 @@ pub struct Desk {
     pub full: bool,
     /// 最大化された窓がある
     pub zoomed: bool,
+    /// バーの後ろに、窓が入り込んでいる
+    pub low: bool,
     /// その窓の下端の色
     pub colour: Option<(u8, u8, u8)>,
 }
@@ -442,7 +444,16 @@ impl Finder {
                     }
                 }
             });
-            Desk { mon, full, zoomed: big.is_some(), colour }
+            // 場所が空けてあれば、最大化した窓はバーの後ろまで来ない
+            let room = r.bottom - m.work.bottom >= 24;
+            let top = if room { m.work.bottom } else { r.bottom - (48.0 * m.scale) as i32 };
+            let low = all.iter().any(|h| unsafe {
+                let mut q = RECT::default();
+                !IsIconic(*h).as_bool() && !(room && IsZoomed(*h).as_bool())
+                    && DwmGetWindowAttribute(*h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_ok()
+                    && q.bottom > top + 2 && q.top < r.bottom && q.right > r.left && q.left < r.right
+            });
+            Desk { mon, full, zoomed: big.is_some(), low, colour }
         }).collect()
     }
 }
