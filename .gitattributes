@@ -1,2 +1,4 @@
 *.bat -text
 *.ico binary
+*.res binary
+*.sh text eol=lf
