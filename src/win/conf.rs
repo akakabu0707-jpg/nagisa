@@ -47,6 +47,8 @@ pub struct Conf {
     pub wishes: Vec<crate::mix::Wish>,
     /// アイコンの番をしない
     pub noicons: bool,
+    /// ガラスの質感を使わない
+    pub noglass: bool,
 }
 impl Conf {
     pub fn load() -> Conf {
@@ -56,6 +58,8 @@ impl Conf {
                 c.confirmed = v.into();
             } else if l == "noicons=1" {
                 c.noicons = true;
+            } else if l == "noglass=1" {
+                c.noglass = true;
             } else if l == "winkey=1" {
                 c.winkey = true;
             } else if let Some(v) = l.strip_prefix("wish=") {
@@ -85,6 +89,9 @@ impl Conf {
         let mut s = format!("confirmed={}\n", self.confirmed);
         if self.noicons {
             s += "noicons=1\n";
+        }
+        if self.noglass {
+            s += "noglass=1\n";
         }
         if self.winkey {
             s += "winkey=1\n";

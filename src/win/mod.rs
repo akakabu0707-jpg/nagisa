@@ -135,9 +135,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Move(me, x, y));
             }
             WM_MOUSELEAVE => push(Ev::Leave(me)),
-            WM_LBUTTONDOWN => push(Ev::Down(me)),
+            WM_LBUTTONDOWN => {
+                // メニューを閉じた直後は、マウスの場所を忘れている
+                push(Ev::Move(me, x, y));
+                push(Ev::Down(me));
+            }
             WM_LBUTTONUP => push(Ev::Up(me)),
-            WM_RBUTTONUP => push(Ev::Right(me)),
+            WM_RBUTTONUP => {
+                // メニューを閉じた直後は、マウスの場所を忘れている
+                push(Ev::Move(me, x, y));
+                push(Ev::Right(me));
+            }
             WM_MBUTTONUP => push(Ev::Middle(me)),
             WM_MOUSEWHEEL => push(Ev::Wheel(me, (w.0 >> 16) as i16 as f32 / 120.0)),
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -293,6 +301,7 @@ struct Bar {
     want: Sender<String>,
     desk: Sender<desk::Ask>,
     news: Receiver<News>,
+    backs: Vec<((i32, i32, i32, i32), Rc<crate::glass::Back>)>,
     /// 見張り役の返事を待っている
     arming: Option<(Instant, u64)>,
     /// 始まってすぐ自動で置き換える予定の時刻
@@ -945,6 +954,14 @@ impl Bar {
             let mut moving = p.foot.step(dt2, 16.0, 0.3);
             moving |= p.draw_band(dt2, tucked);
             self.model.card = p.card.clone();
+            let mon = p.m.mon;
+            let back = self.backs.iter().find(|b| b.0 == (mon.left, mon.top, mon.right, mon.bottom)).map(|b| b.1.clone());
+            self.text.behind = back.map(|b| crate::glass::Behind {
+                back: b,
+                at: (((mon.right - mon.left - p.screen.size.0) / 2) as f32, p.foot.to - mon.top as f32 - p.screen.size.1 as f32),
+                tone: p.tone,
+                fade: p.fade.x,
+            });
             p.busy = p.ui.frame(&self.model, p.mouse, dt, &mut p.map, &mut self.text, p.m.scale) | moving;
             p.dirty = false;
             let (w, h) = p.screen.size;
@@ -1091,6 +1108,10 @@ impl Bar {
                         x.icon = Some(Rc::new(a));
                         self.all_dirty();
                     }
+                }
+                News::Glass(v) => {
+                    self.backs = v.into_iter().map(|(r, b)| (r, Rc::new(b))).collect();
+                    self.all_dirty();
                 }
                 News::Media(p) => {
                     if let Some(p) = &p {
@@ -1325,6 +1346,7 @@ impl Bar {
             (if r { "お試しに戻す（元のタスクバーを出す）" } else { "タスクバーを置き換える" }.into(), false, true),
             (if auto && blocked() { "PCを起動したら自動で始める（Windows側でオフ。押すと設定を開く）" } else { "PCを起動したら自動で始める" }.into(), auto && !blocked(), sure || auto),
             ("Windowsキーでも、なぎさのスタートを開く".into(), self.conf.winkey, true),
+            ("ガラスの質感".into(), !self.conf.noglass, true),
             line(),
             ("タスクマネージャー".into(), false, true),
             ("Windowsの設定".into(), false, true),
@@ -1348,29 +1370,34 @@ impl Bar {
                 self.conf.save();
                 conf::log(&format!("Windowsキーで開く: {}", self.conf.winkey));
             }
-            Some(4) => apps::open("taskmgr.exe"),
-            Some(5) => apps::open("ms-settings:"),
-            Some(9) => {
+            Some(3) => {
+                self.conf.noglass = !self.conf.noglass;
+                self.conf.save();
+                let _ = self.desk.send(desk::Ask::Glass(!self.conf.noglass));
+            }
+            Some(5) => apps::open("taskmgr.exe"),
+            Some(6) => apps::open("ms-settings:"),
+            Some(10) => {
                 conf::log("安全テスト：クラッシュ");
                 unsafe {
                     let _ = TerminateProcess(GetCurrentProcess(), 0xdead);
                 }
             }
-            Some(10) => {
+            Some(11) => {
                 conf::log("安全テスト：フリーズ");
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
-            Some(11) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
-            Some(12) => {
+            Some(12) => apps::open(&conf::dir().join("log.txt").to_string_lossy()),
+            Some(13) => {
                 if let Some(u) = updater() {
                     conf::log("アップデートを始めます");
                     apps::open(&u.to_string_lossy());
                 }
             }
-            Some(14) => self.quit = true,
-            Some(7) => self.desktop(at),
+            Some(15) => self.quit = true,
+            Some(8) => self.desktop(at),
             _ => {}
         }
     }
@@ -1789,7 +1816,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         feeds::items_thread(r, tell(tx.clone()));
         feeds::load_thread(tell(tx.clone()));
         let (desk, r) = channel();
-        desk::thread(!conf.noicons, r, tell(tx));
+        desk::thread(!conf.noicons, !conf.noglass, r, tell(tx));
 
         if conf.pins.is_none() {
             conf.pins = Some(apps::import());
@@ -1839,6 +1866,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             asked: Default::default(),
             voices: HashMap::new(),
             news,
+            backs: vec![],
             arming: None,
             auto: go.then(|| Instant::now() + Duration::from_secs(if auto { 5 } else { 1 })),
             guard: safe::Pulse::new(),

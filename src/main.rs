@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! なぎさ：必ず元に戻せる、Windows 11用のタスクバー。
 mod cal;
+mod glass;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod keep;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -55,12 +56,16 @@ fn main() {
         cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 9, 26),
     };
     let mut n = 0;
+    // 2つ目に壁紙の絵（2560x1440）を渡すと、ガラスで描く
+    let wall = std::env::args().nth(1).and_then(|p| image::open(p).ok()).map(|i| i.into_rgb8());
+    let back = wall.as_ref().and_then(|w| glass::Back::new(1, w, (w.width() as usize, w.height() as usize), (2560, 1440), glass::Fit::Fill, [0; 3])).map(|b| (glass::Behind { back: std::rc::Rc::new(b), at: (0.0, 0.0), tone: [0.0; 3], fade: 0.0 }, 430.0));
     let big = |m: &Model| matches!(m.card, Some(Card::Mixer | Card::Calendar | Card::Start));
     let mut shot = |m: &Model, mouse: Option<(f32, f32)>, wait: f32, s: f32| {
         let mut u = Ui::new();
         u.sync(&m.apps);
         let mut p = tiny_skia::Pixmap::new((1700.0 * s) as u32, ((if big(m) { TALLER } else { TALL }) * s) as u32).unwrap();
         for _ in 0..(wait * 60.0) as u32 {
+            text.behind = back.as_ref().map(|b| glass::Behind { at: (b.1, 1440.0 - p.height() as f32), ..b.0.clone() });
             u.frame(m, mouse, 1.0 / 60.0, &mut p, &mut text, s);
         }
         let t = std::time::Instant::now();
@@ -68,6 +73,15 @@ fn main() {
             u.frame(m, mouse, 0.0001, &mut p, &mut text, s);
         }
         println!("{n}: {:.2} ms/こま, 押せる場所 {}", t.elapsed().as_secs_f32() * 20.0, u.hits.len());
+        if let Some(w) = &wall {
+            let mut o = tiny_skia::Pixmap::new(p.width(), p.height()).unwrap();
+            for (i, d) in o.pixels_mut().iter_mut().enumerate() {
+                let c = w.get_pixel(430 + i as u32 % p.width(), 1440 - p.height() + i as u32 / p.width());
+                *d = tiny_skia::ColorU8::from_rgba(c.0[0], c.0[1], c.0[2], 255).premultiply();
+            }
+            o.draw_pixmap(0, 0, p.as_ref(), &Default::default(), Default::default(), None);
+            p = o;
+        }
         p.save_png(format!("/tmp/n{n}.png")).unwrap();
         n += 1;
     };

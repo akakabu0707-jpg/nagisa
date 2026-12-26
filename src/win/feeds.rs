@@ -38,6 +38,8 @@ pub enum News {
     /// お知らせのカード
     Say(String, String),
     Media(Option<Playing>),
+    /// 画面ごとの、ぼかした壁紙（画面の左、上、右、下）
+    Glass(Vec<((i32, i32, i32, i32), crate::glass::Back)>),
 }
 pub enum Ask {
     Look,

@@ -3,6 +3,7 @@
 use super::conf;
 use super::feeds::News;
 use super::monitors;
+use crate::glass::{Back, Fit};
 use crate::keep::{Act, Keeper, Spot};
 use crate::sea::{self, Hour};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -23,6 +24,8 @@ pub enum Ask {
     PutBack,
     Paint(Hour),
     Unpaint,
+    /// ガラスの質感を使うかどうか
+    Glass(bool),
 }
 
 /// デスクトップのアイコンが並んでいる場所。毎回取り直すので、エクスプローラーが起動し直しても平気。
@@ -213,11 +216,75 @@ fn unpaint() -> Result<usize, String> {
     }
     Err("前の背景に戻せませんでした".into())
 }
+/// 今の壁紙の目印。変わったときだけ、絵を読み直す
+type Sign = Vec<((i32, i32, i32, i32), String, Option<SystemTime>, i32, u32)>;
+fn sign() -> windows::core::Result<Sign> {
+    let w = papers()?;
+    let mut v = vec![];
+    unsafe {
+        let how = w.GetPosition()?.0;
+        let ground = w.GetBackgroundColor().map_or(0, |c| c.0);
+        for i in 0..w.GetMonitorDevicePathCount()? {
+            let Ok(id) = w.GetMonitorDevicePathAt(i).map(string) else { continue };
+            let id = HSTRING::from(id);
+            let Ok(r) = w.GetMonitorRECT(&id) else { continue };
+            if r.right - r.left < 200 || r.bottom - r.top < 200 {
+                continue;
+            }
+            let p = w.GetWallpaper(&id).map(string).unwrap_or_default();
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            v.push(((r.left, r.top, r.right, r.bottom), p, t, how, ground));
+        }
+    }
+    Ok(v)
+}
+/// 画面ごとの壁紙を聞けないときの予備。全部の画面で同じ絵とみなす
+fn sign_plain() -> Option<Sign> {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDESKWALLPAPER};
+    let mut b = [0u16; 1024];
+    unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, b.len() as u32, Some(b.as_mut_ptr() as _), Default::default()).ok()? };
+    let p = super::apps::text(&b);
+    let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+    Some(monitors().iter().map(|m| ((m.mon.left, m.mon.top, m.mon.right, m.mon.bottom), p.clone(), Some(t), DWPOS_FILL.0, 0)).collect())
+}
+fn backs(s: &Sign, id: &mut u64) -> Vec<((i32, i32, i32, i32), Back)> {
+    let mut last: Option<(String, image::RgbImage)> = None;
+    let (x, y) = (s.iter().map(|s| s.0 .0).min().unwrap_or(0), s.iter().map(|s| s.0 .1).min().unwrap_or(0));
+    let (x1, y1) = (s.iter().map(|s| s.0 .2).max().unwrap_or(0), s.iter().map(|s| s.0 .3).max().unwrap_or(0));
+    s.iter().filter_map(|(r, path, _, how, ground)| {
+        let ground = [*ground as u8, (*ground >> 8) as u8, (*ground >> 16) as u8];
+        if last.as_ref().is_none_or(|l| l.0 != *path) {
+            let pic = if path.is_empty() { None } else { picture(path) };
+            // 壁紙はあるのに読めない形式のときは、ガラスにしない
+            if pic.is_none() && !path.is_empty() {
+                return None;
+            }
+            last = Some((path.clone(), pic.unwrap_or_else(|| image::RgbImage::from_pixel(1, 1, image::Rgb(ground)))));
+        }
+        let pic = &last.as_ref()?.1;
+        let fit = match DESKTOP_WALLPAPER_POSITION(*how) {
+            DWPOS_STRETCH => Fit::Stretch,
+            DWPOS_FIT => Fit::Inside,
+            DWPOS_SPAN => Fit::Span(r.0 - x, r.1 - y, x1 - x, y1 - y),
+            _ => Fit::Fill,
+        };
+        *id += 1;
+        Some((*r, Back::new(*id, pic, (pic.width() as usize, pic.height() as usize), ((r.2 - r.0) as usize, (r.3 - r.1) as usize), fit, ground)?))
+    }).collect()
+}
+fn picture(p: &str) -> Option<image::RgbImage> {
+    let mut r = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?;
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(16000);
+    l.max_image_height = Some(16000);
+    r.limits(l);
+    Some(r.decode().ok()?.into_rgb8())
+}
 pub fn painted() -> bool {
     before().exists()
 }
 
-pub fn thread(mut on: bool, todo: Receiver<Ask>, tell: impl Fn(News) + Send + 'static) {
+pub fn thread(mut on: bool, mut glass: bool, todo: Receiver<Ask>, tell: impl Fn(News) + Send + 'static) {
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -228,7 +295,20 @@ pub fn thread(mut on: bool, todo: Receiver<Ask>, tell: impl Fn(News) + Send + 's
         let mut wall = SystemTime::now();
         let mut busy = Instant::now();
         let say = |a: &str, b: String| tell(News::Say(a.into(), b));
+        let (mut known, mut looked, mut id) = (Sign::new(), None::<Instant>, 0);
         loop {
+            if glass && looked.is_none_or(|t| t.elapsed() > Duration::from_secs(9)) {
+                looked = Some(Instant::now());
+                match sign().ok().or_else(sign_plain) {
+                    Some(s) if s != known => {
+                        let v = backs(&s, &mut id);
+                        conf::log(&format!("ガラス用に壁紙を読みました（{}/{}画面）", v.len(), s.len()));
+                        known = s;
+                        tell(News::Glass(v));
+                    }
+                    _ => {}
+                }
+            }
             // 画面が変わったあとの1分だけ、こまめに見る
             let nap = if busy.elapsed() < Duration::from_secs(70) { 2 } else { 10 };
             let ask = match todo.recv_timeout(Duration::from_secs(nap)) {
@@ -247,6 +327,7 @@ pub fn thread(mut on: bool, todo: Receiver<Ask>, tell: impl Fn(News) + Send + 's
             let (key, at, main) = layout();
             match ask {
                 Some(Ask::Stir) => {
+                    looked = None;
                     k.stir(now);
                     busy = Instant::now();
                     continue;
@@ -281,7 +362,16 @@ pub fn thread(mut on: bool, todo: Receiver<Ask>, tell: impl Fn(News) + Send + 's
                     }
                     continue;
                 }
+                Some(Ask::Glass(b)) => {
+                    (glass, looked) = (b, None);
+                    known.clear();
+                    if !b {
+                        tell(News::Glass(vec![]));
+                    }
+                    continue;
+                }
                 Some(Ask::Paint(h)) => {
+                    looked = None;
                     say("背景を描いています", "画面の大きさに合わせて描くので、少し待ってください".into());
                     match paint(h) {
                         Ok(n) => say("背景を変えました", format!("{n}画面。元の背景には、いつでも戻せます")),
@@ -290,6 +380,7 @@ pub fn thread(mut on: bool, todo: Receiver<Ask>, tell: impl Fn(News) + Send + 's
                     continue;
                 }
                 Some(Ask::Unpaint) => {
+                    looked = None;
                     match unpaint() {
                         Ok(_) => say("元の背景に戻しました", "なぎさの背景は、また選べます".into()),
                         Err(e) => say("背景を戻せませんでした", e),

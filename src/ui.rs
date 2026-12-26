@@ -18,7 +18,7 @@ const REACH: f32 = 84.0;
 
 const BASE: Ink = Ink(0x0d, 0x18, 0x1e, 0.9);
 const TEXT: Ink = Ink(0xf0, 0xf5, 0xf6, 1.0);
-const SOFT: Ink = Ink(0xa3, 0xb7, 0xbf, 1.0);
+const SOFT: Ink = Ink(0xbc, 0xcd, 0xd4, 1.0);
 const MAIN: Ink = Ink(0x4c, 0xc9, 0xd9, 1.0);
 const WARN: Ink = Ink(0xff, 0xc8, 0x57, 1.0);
 const WHITE: Ink = Ink(255, 255, 255, 1.0);
@@ -218,6 +218,9 @@ fn zoom(u: f32, amount: f32) -> f32 {
 fn isle(c: &mut Canvas, r: Box4, ink: Ink) {
     for (d, a) in [(6.0, 0.03), (3.5, 0.05), (1.5, 0.09)] {
         c.fill(b(r.x, r.y + 1.0, r.w, r.h).grow(d), r.h / 2.0 + d, Ink(0, 0, 0, a));
+    }
+    if c.glass(r, r.h / 2.0, ink, false) {
+        return;
     }
     c.fill(r, r.h / 2.0, ink);
     c.edge(r, r.h / 2.0, 1.0, WHITE.a(0.1));

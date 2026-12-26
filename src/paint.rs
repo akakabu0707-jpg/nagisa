@@ -1,4 +1,5 @@
 //! 絵を描く道具。CPUだけで描くので、グラフィックドライバーの調子に左右されない。
+use crate::glass::Behind;
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use std::collections::HashMap;
 use tiny_skia::*;
@@ -56,10 +57,16 @@ pub struct Type {
     cache: HashMap<Key, Mask>,
     /// 大きなカードの下地。毎回塗ると重いので、描いたものを取っておく
     plates: Vec<((u32, u32, [u8; 3], u32), Pixmap)>,
+    /// ガラスにするときの、後ろの景色。ないときは、これまでどおり塗る
+    pub behind: Option<Behind>,
+    /// 描いたガラス。最後に使った順番も覚えておく
+    panes: Vec<(PaneKey, u64, Pixmap)>,
+    turn: u64,
 }
+type PaneKey = ((u64, [u8; 3], u8), [i32; 4], [u8; 4], bool);
 impl Type {
     pub fn new(sets: [&[&str]; 2]) -> Type {
-        let mut t = Type { fonts: vec![], heavy: vec![], normal: vec![], cache: HashMap::new(), plates: vec![] };
+        let mut t = Type { fonts: vec![], heavy: vec![], normal: vec![], cache: HashMap::new(), plates: vec![], behind: None, panes: vec![], turn: 0 };
         for (i, set) in sets.iter().enumerate() {
             for path in *set {
                 let (file, index) = path.split_once('#').unwrap_or((path, "0"));
@@ -198,6 +205,37 @@ impl Canvas<'_> {
             self.map.stroke_path(&p, &self.paint(i), &Stroke { width: w, ..Default::default() }, self.t(), None);
         }
     }
+    /// ガラスを1枚。同じものは描き直さない。後ろの景色がなければ false
+    pub fn glass(&mut self, r: Box4, round: f32, ink: Ink, big: bool) -> bool {
+        let Some(h) = &self.text.behind else { return false };
+        let s = self.s;
+        let q = b((r.x * s).round(), (r.y * s).round(), (r.w * s).round(), (r.h * s).round());
+        if q.w < 2.0 || q.h < 2.0 {
+            return true;
+        }
+        // カードは開くときに少し動くので、高さの違いでは描き直さない
+        let y = if big { 0 } else { (h.at.1 + q.y) as i32 };
+        let key: PaneKey = (h.key(), [(h.at.0 + q.x) as i32, y, q.w as i32, q.h as i32], [ink.0, ink.1, ink.2, (ink.3 * 255.0) as u8], big);
+        self.text.turn += 1;
+        let turn = self.text.turn;
+        let at = match self.text.panes.iter().position(|p| p.0 == key) {
+            Some(i) => i,
+            None => {
+                let Some(m) = h.pane(q, round * s, s, ink, big) else { return false };
+                if self.text.panes.len() >= 40 {
+                    if let Some(old) = (0..self.text.panes.len()).min_by_key(|i| self.text.panes[*i].1) {
+                        self.text.panes.swap_remove(old);
+                    }
+                }
+                self.text.panes.push((key, turn, m));
+                self.text.panes.len() - 1
+            }
+        };
+        self.text.panes[at].1 = turn;
+        let p = PixmapPaint { opacity: self.alpha.clamp(0.0, 1.0), ..Default::default() };
+        self.map.draw_pixmap(q.x as i32, q.y as i32, self.text.panes[at].2.as_ref(), &p, Transform::identity(), None);
+        true
+    }
     /// 影と縁の付いた、大きなカードの下地
     pub fn plate(&mut self, r: Box4, round: f32, ink: Ink) {
         let s = self.s;
@@ -224,8 +262,10 @@ impl Canvas<'_> {
             }
         };
         let p = PixmapPaint { opacity: self.alpha.clamp(0.0, 1.0), ..Default::default() };
+        // ガラスのときは、上に重ねて影だけを使う
         let (x, y) = (((r.x - pad) * s).round() as i32, ((r.y - pad) * s).round() as i32);
         self.map.draw_pixmap(x, y, self.text.plates[at].1.as_ref(), &p, Transform::identity(), None);
+        self.glass(r, round, ink, true);
     }
     pub fn line(&mut self, pts: &[(f32, f32)], w: f32, i: Ink) {
         let mut p = PathBuilder::new();
