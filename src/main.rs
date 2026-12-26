@@ -4,6 +4,7 @@ mod cal;
 mod glass;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod keep;
+mod news;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mix;
 mod paint;
@@ -49,7 +50,7 @@ fn main() {
         Rc::new(paint::Art::new(96, 96, &v).unwrap())
     };
     let cover = icon(240, 130, 90);
-    let app = |id: &str, i, open, active| App { id: id.into(), name: id.into(), icon: i, open, active, alert: id == "Discord" };
+    let app = |id: &str, i, open, active| App { id: id.into(), name: id.into(), icon: i, open, active, news: match id { "Discord" => Some(3), "Blender" => Some(0), _ => None } };
     let mut m = Model {
         apps: vec![app("エクスプローラー", Some(icon(255, 200, 80)), 1, false), app("Google Chrome", Some(icon(80, 160, 240)), 2, true), app("Blender", Some(icon(240, 130, 40)), 1, false), app("Discord", Some(icon(110, 110, 240)), 1, false), app("すいすい", None, 0, false), app("Visual Studio Code", Some(icon(40, 140, 210)), 0, false)],
         media: Some(Media { title: "夜明けのドライブ".into(), artist: "架空のバンド".into(), tint: cover.colour(), art: Some(cover), playing: true, rest: false, at: 83.0, len: 214.0 }),

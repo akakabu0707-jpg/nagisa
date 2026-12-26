@@ -37,6 +37,8 @@ pub enum News {
     Icon(String, Option<Raw>),
     /// 見つかったファイル。どの検索の分か
     Files(u64, Vec<super::find::Hit>),
+    /// Windowsの通知が届いた
+    Notes(Vec<super::notes::Note>),
     /// お知らせのカード
     Say(String, String),
     Media(Option<Playing>),

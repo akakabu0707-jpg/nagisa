@@ -20,6 +20,8 @@ const BASE: Ink = Ink(0x0d, 0x18, 0x1e, 0.9);
 const TEXT: Ink = Ink(0xf0, 0xf5, 0xf6, 1.0);
 const SOFT: Ink = Ink(0xbc, 0xcd, 0xd4, 1.0);
 const MAIN: Ink = Ink(0x4c, 0xc9, 0xd9, 1.0);
+/// 新着の印
+const NEWS: Ink = Ink(0xe8, 0x4d, 0x4f, 1.0);
 const WARN: Ink = Ink(0xff, 0xc8, 0x57, 1.0);
 const WHITE: Ink = Ink(255, 255, 255, 1.0);
 
@@ -30,7 +32,8 @@ pub struct App {
     pub icon: Option<Rc<Art>>,
     pub open: usize,
     pub active: bool,
-    pub alert: bool,
+    /// 新着。数が分からないときは Some(0)
+    pub news: Option<u32>,
 }
 #[derive(Clone)]
 pub struct Media {
@@ -223,6 +226,9 @@ struct Slot {
     app: App,
     grow: Spring,
     hop: Option<f32>,
+    /// 新着の印の大きさと、消えていく間も見せる数
+    badge: Spring,
+    mark: String,
     here: bool,
     /// 並べ替えたときに、前の場所からすべって動く
     slide: Spring,
@@ -317,10 +323,18 @@ impl Ui {
         let mut old: Vec<Option<Slot>> = std::mem::take(&mut self.slots).into_iter().map(Some).collect();
         for a in apps {
             let was = old.iter_mut().find(|s| s.as_ref().is_some_and(|s| s.app.id == a.id)).and_then(Option::take);
-            let mut s = was.unwrap_or(Slot { app: a.clone(), grow: Spring::at(if first { 1.0 } else { 0.0 }), hop: None, here: true, slide: Spring::default(), was: 0.0, moved: false });
+            let mut s = was.unwrap_or(Slot { app: a.clone(), grow: Spring::at(if first { 1.0 } else { 0.0 }), hop: None, badge: Spring::default(), mark: String::new(), here: true, slide: Spring::default(), was: 0.0, moved: false });
             if a.open > 0 && s.app.open == 0 {
                 s.hop = None;
             }
+            if let Some(n) = a.news {
+                // 届いたときに1回だけ跳ねる。数が減っただけなら跳ねない
+                if self.lively && !first && s.app.news.is_none_or(|o| n > o) {
+                    s.hop = Some(0.0);
+                }
+                s.mark = crate::news::mark(n);
+            }
+            s.badge.to = a.news.is_some() as u8 as f32;
             s.app = a.clone();
             s.here = true;
             s.grow.to = 1.0;
@@ -420,6 +434,10 @@ impl Ui {
             } else {
                 busy |= s.slide.step(dt, 22.0, 0.2);
             }
+            if !self.lively {
+                s.badge.x = s.badge.to;
+            }
+            busy |= s.badge.step(dt, 18.0, 0.01);
             s.was = at + s.slide.x;
             at += step * s.grow.x.clamp(0.0, 1.0);
         }
@@ -471,8 +489,22 @@ impl Ui {
             }
             if s.app.open > 0 {
                 let w = if s.app.active { 14.0 } else { 5.0 };
-                let ink = if s.app.alert { WARN } else if s.app.active { MAIN } else { SOFT.a(0.8) };
+                let ink = if s.app.active { MAIN } else { SOFT.a(0.8) };
                 c.fill(b(mid - w / 2.0, cy + 14.5, w, 3.0), 1.5, ink);
+            }
+            // 新着の印。アイコンの右上に重ねるだけで、となりは動かさない
+            if s.badge.x > 0.02 {
+                let g = s.badge.x.min(1.15);
+                let tw = if s.mark.is_empty() { 0.0 } else { c.text.width(&s.mark, 10.5 * scale, true) / scale };
+                let h = if s.mark.is_empty() { 11.0 } else { 16.0 };
+                let w = if s.mark.is_empty() { h } else { (tw + 9.0).max(h) };
+                let (x, y) = (r.x + r.w - 3.0, r.y + 4.0);
+                let e = b(x - w * g / 2.0, y - h * g / 2.0, w * g, h * g);
+                c.fill(e.grow(1.8), h * g / 2.0 + 1.8, BASE);
+                c.fill(e, h * g / 2.0, NEWS);
+                if g > 0.7 {
+                    c.write(&s.mark, x - tw / 2.0, y, 10.5, true, WHITE);
+                }
             }
             c.alpha = 1.0;
             if s.here {

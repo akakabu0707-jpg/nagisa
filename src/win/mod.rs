@@ -5,6 +5,7 @@ mod desk;
 mod feeds;
 mod find;
 mod live;
+mod notes;
 mod peep;
 mod safe;
 mod sound;
@@ -304,7 +305,8 @@ struct Bar {
     infos: Vec<apps::Info>,
     desks: Vec<apps::Desk>,
     icons: HashMap<String, Rc<Art>>,
-    alerts: Vec<isize>,
+    /// 呼んでいるアプリと、届いた通知の数。そのアプリを前に出したら消える
+    alerts: HashMap<String, u32>,
     playing: Option<feeds::Playing>,
     cover: Option<Rc<Art>>,
     bad: u32,
@@ -1167,16 +1169,23 @@ impl Bar {
     // ---- 中身 ----
     fn apps(&mut self) {
         let f = front().0 as isize;
-        self.alerts.retain(|h| *h != f);
+        if let Some(i) = self.infos.iter().find(|i| i.windows.iter().any(|w| w.hwnd == f)) {
+            self.alerts.remove(&i.id);
+        }
         let v: Vec<ui::App> = self.infos.iter().map(|i| ui::App {
             id: i.id.clone(),
             name: i.name.clone(),
             icon: self.icons.get(&i.id).cloned(),
             open: i.windows.len(),
             active: i.windows.iter().any(|w| w.hwnd == f),
-            alert: i.windows.iter().any(|w| self.alerts.contains(&w.hwnd)),
+            news: {
+                // 窓の名前に数を書くアプリなら、それがいちばん正しい
+                let told = if crate::news::browser(&i.id) { 0 } else { i.windows.iter().map(|w| crate::news::count(&w.title)).max().unwrap_or(0) };
+                let here = i.windows.iter().any(|w| w.hwnd == f);
+                if here { None } else if told > 0 { Some(told) } else { self.alerts.get(&i.id).copied() }
+            },
         }).collect();
-        let same = v.len() == self.model.apps.len() && v.iter().zip(&self.model.apps).all(|(a, b)| a.id == b.id && a.open.min(1) == b.open.min(1) && a.active == b.active && a.alert == b.alert && a.icon.is_some() == b.icon.is_some());
+        let same = v.len() == self.model.apps.len() && v.iter().zip(&self.model.apps).all(|(a, b)| a.id == b.id && a.open.min(1) == b.open.min(1) && a.active == b.active && a.news == b.news && a.icon.is_some() == b.icon.is_some());
         self.views();
         if !same {
             self.panes.iter_mut().for_each(|p| p.ui.sync(&v));
@@ -1306,6 +1315,18 @@ impl Bar {
                         self.all_dirty();
                         self.full();
                     }
+                }
+                News::Notes(v) => {
+                    let f = front().0 as isize;
+                    for n in v {
+                        let i = self.infos.iter().find(|i| crate::news::fits(&n.from, &n.name, &i.id, &i.name));
+                        // 中身は書かず、どのアプリかだけを残す
+                        conf::log(&format!("通知が届きました: {}（{}）", n.from, if i.is_some() { "印を付けます" } else { "バーにないアプリ" }));
+                        if let Some(i) = i.filter(|i| !i.windows.iter().any(|w| w.hwnd == f)) {
+                            *self.alerts.entry(i.id.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    self.apps();
                 }
                 News::Load(c, m, g) => {
                     let r = |x: f32| (x * 100.0).round() as i32;
@@ -1899,8 +1920,14 @@ impl Bar {
                 self.apps();
             }
             Ev::Flash(h) => {
-                if !self.alerts.contains(&h) && h != front().0 as isize {
-                    self.alerts.push(h);
+                if h != front().0 as isize {
+                    let i = self.infos.iter().find(|i| i.windows.iter().any(|w| w.hwnd == h)).map(|i| i.id.clone()).or_else(|| {
+                        let o = apps::owner_of(h);
+                        self.infos.iter().find(|i| i.id == o).map(|i| i.id.clone())
+                    });
+                    if let Some(i) = i {
+                        self.alerts.entry(i).or_insert(0);
+                    }
                 }
                 self.apps();
             }
@@ -2160,6 +2187,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         let (want, r) = channel();
         feeds::items_thread(r, tell(tx.clone()));
         feeds::load_thread(tell(tx.clone()));
+        notes::thread(tell(tx.clone()));
         let (seek, r) = channel();
         find::thread(r, tell(tx.clone()));
         let (desk, r) = channel();
@@ -2189,7 +2217,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             infos: vec![],
             desks: vec![],
             icons: HashMap::new(),
-            alerts: vec![],
+            alerts: HashMap::new(),
             playing: None,
             cover: None,
             bad: 0,

@@ -571,6 +571,13 @@ pub fn about(pid: u32) -> Option<(String, String, Option<Raw>)> {
     Some((path.to_lowercase(), name, icon))
 }
 /// 名前だけ速く知りたいとき
+/// 窓の持ち主。トレイに隠れている窓でも分かる
+pub fn owner_of(h: isize) -> String {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(h as _), Some(&mut pid)) };
+    let (path, pack) = process(pid);
+    pack.unwrap_or_else(|| same_app(&path.to_lowercase()))
+}
 pub fn path_of(pid: u32) -> String {
     process(pid).0.to_lowercase()
 }

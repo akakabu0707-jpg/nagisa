@@ -19,6 +19,18 @@ jobs:
           Start-Service WSearch
           (Get-Service WSearch).Status
           "INDEX=1" >> $env:GITHUB_ENV
+      - name: 通知を受け取れるようにする
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          foreach ($r in 'HKLM:', 'HKCU:') {
+            $k = "$r\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\userNotificationListener"
+            "$k = $((Get-ItemProperty $k -ErrorAction SilentlyContinue).Value)"
+            New-Item $k -Force | Out-Null; Set-ItemProperty $k Value Allow
+            New-Item "$k\NonPackaged" -Force | Out-Null; Set-ItemProperty "$k\NonPackaged" Value Allow
+          }
+          Get-Service WpnService, WpnUserService*, camsvc | Format-Table Name, Status | Out-String
+          Restart-Service camsvc -Force
       - run: cargo test --release --locked -- --test-threads=1 --nocapture
       - run: cargo build --release --locked
       - name: アイコンと名前が付いているか
