@@ -9,6 +9,7 @@ mod notes;
 mod peep;
 mod safe;
 mod sound;
+mod tray;
 mod winkey;
 
 use crate::paint::{Art, Ink, Type};
@@ -298,6 +299,9 @@ struct Bar {
     /// ファイル探しを頼む先と、いま待っている番号
     seek: Sender<(u64, String)>,
     seeking: u64,
+    /// 裏のアプリを調べてもらう先と、分かったもの
+    hear: Sender<()>,
+    behind: Vec<tray::Tray>,
     /// ファイルのアイコン。種類ごとに1つだけ覚える
     kinds: HashMap<String, Rc<Art>>,
     voices: HashMap<String, Rc<Art>>,
@@ -523,7 +527,7 @@ fn front() -> HWND {
     }
 }
 fn big(c: &Option<Card>) -> bool {
-    matches!(c, Some(Card::Mixer | Card::Calendar | Card::Start))
+    matches!(c, Some(Card::Mixer | Card::Calendar | Card::Start | Card::Tray))
 }
 fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -570,6 +574,10 @@ impl Bar {
         match c {
             Card::Mixer => {
                 let _ = self.turn.send(Turn::Open(true));
+            }
+            Card::Tray => {
+                self.model.tray_wait = true;
+                let _ = self.hear.send(());
             }
             Card::Start => {
                 self.model.query.clear();
@@ -1316,6 +1324,18 @@ impl Bar {
                         self.full();
                     }
                 }
+                News::Tray(v, done) => {
+                    // 調べている途中は、前に分かったものを消さないで足していく
+                    if done || v.len() >= self.behind.len() {
+                        self.model.tray = v.iter().map(|t| ui::Behind {
+                            it: ui::Item { id: t.key.clone(), name: t.name.clone(), icon: t.icon.as_ref().and_then(|r| r.art()).map(Rc::new) },
+                            tip: t.tip.clone(),
+                        }).collect();
+                        self.behind = v;
+                    }
+                    self.model.tray_wait = !done;
+                    self.all_dirty();
+                }
                 News::Notes(v) => {
                     let f = front().0 as isize;
                     for n in v {
@@ -1562,7 +1582,13 @@ impl Bar {
                 self.media();
                 let _ = self.todo.send(Do::Toggle);
             }
-            Hit::Peek => self.toggle_peek(),
+            Hit::Peek => {
+                self.close_card(false);
+                self.toggle_peek();
+            }
+            Hit::TrayOpen => self.show_card(n, Card::Tray),
+            Hit::Tray(k) => self.behind(&k, false),
+            Hit::TrayMenu(k) => self.behind(&k, true),
             Hit::Replace => self.replace(),
             Hit::Keep => {
                 self.conf.confirmed = Conf::stamp();
@@ -1578,6 +1604,15 @@ impl Bar {
             Hit::Revert => self.back("", ""),
             Hit::Close => self.panes[n].card = None,
             Hit::Bar => {}
+        }
+        self.all_dirty();
+    }
+    /// 裏のアプリを開くか、そのアプリのメニューを出す
+    fn behind(&mut self, key: &str, menu: bool) {
+        let Some(t) = self.behind.iter().find(|t| t.key == key).cloned() else { return };
+        self.close_card(false);
+        if !tray::press(&t, menu) {
+            self.notice("このアプリには伝えられませんでした", "管理者として動いているか、もう終わっています。「^」→「元のタスクバーを出す」からなら操作できます");
         }
         self.all_dirty();
     }
@@ -1634,6 +1669,9 @@ impl Bar {
         let h = if matches!(h, Hit::Window(_) | Hit::Shut(_)) { return } else { h };
         if self.confirm.is_some() {
             return;
+        }
+        if let Hit::Tray(k) | Hit::TrayMenu(k) = &h {
+            return self.behind(k, true);
         }
         let line = || (String::new(), false, true);
         if let Hit::App(id) = &h {
@@ -1907,6 +1945,8 @@ impl Bar {
                 }
             }
             Ev::Screen => self.place(),
+            // 自分で「もう一度頼んで」と知らせたとき
+            Ev::Explorer if tray::ASKING.load(SeqCst) => {}
             Ev::Explorer => {
                 conf::log("エクスプローラーが起動し直しました");
                 let _ = self.desk.send(desk::Ask::Stir);
@@ -2188,6 +2228,8 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         feeds::items_thread(r, tell(tx.clone()));
         feeds::load_thread(tell(tx.clone()));
         notes::thread(tell(tx.clone()));
+        let (hear, r) = channel();
+        tray::thread(r, tell(tx.clone()));
         let (seek, r) = channel();
         find::thread(r, tell(tx.clone()));
         let (desk, r) = channel();
@@ -2213,7 +2255,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             panes: vec![],
             lively: on.as_bool(),
             text: Type::new(fonts),
-            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: false, pick: 0, today: (2026, 1, 1), views: vec![] },
+            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: false, pick: 0, today: (2026, 1, 1), tray: vec![], tray_wait: false, views: vec![] },
             infos: vec![],
             desks: vec![],
             icons: HashMap::new(),
@@ -2242,6 +2284,8 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             asked: Default::default(),
             seek,
             seeking: 0,
+            hear,
+            behind: vec![],
             kinds: HashMap::new(),
             voices: HashMap::new(),
             news,

@@ -143,7 +143,7 @@ fn window_app(h: HWND) -> Option<String> {
     }
 }
 /// 表示に使う名前。exeの説明から取る
-fn described(path: &str) -> Option<String> {
+pub fn described(path: &str) -> Option<String> {
     unsafe {
         let p = HSTRING::from(path);
         let n = GetFileVersionInfoSizeW(&p, None);
@@ -228,6 +228,17 @@ fn pixels(bmp: HBITMAP) -> Option<Raw> {
         Some(Raw(w as u32, h as u32, v))
     }
 }
+/// ほかのアプリのものでもよい。アイコン自体は片付けない
+pub fn of_icon(i: HICON) -> Option<Raw> {
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(i, &mut info).ok()?;
+        let r = pixels(info.hbmColor);
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        r
+    }
+}
 /// 上の方法で取れなかったときの、昔ながらの取り方
 fn old_icon(path: &str) -> Option<Raw> {
     unsafe {
@@ -235,10 +246,7 @@ fn old_icon(path: &str) -> Option<Raw> {
         if SHDefExtractIconW(&HSTRING::from(path), 0, 0, Some(&mut i), None, 96).is_err() || i.is_invalid() {
             return None;
         }
-        let mut info = ICONINFO::default();
-        let r = GetIconInfo(i, &mut info).ok().and_then(|_| pixels(info.hbmColor));
-        let _ = DeleteObject(info.hbmColor.into());
-        let _ = DeleteObject(info.hbmMask.into());
+        let r = of_icon(i);
         let _ = DestroyIcon(i);
         r
     }

@@ -54,7 +54,7 @@ fn main() {
     let mut m = Model {
         apps: vec![app("エクスプローラー", Some(icon(255, 200, 80)), 1, false), app("Google Chrome", Some(icon(80, 160, 240)), 2, true), app("Blender", Some(icon(240, 130, 40)), 1, false), app("Discord", Some(icon(110, 110, 240)), 1, false), app("すいすい", None, 0, false), app("Visual Studio Code", Some(icon(40, 140, 210)), 0, false)],
         media: Some(Media { title: "夜明けのドライブ".into(), artist: "架空のバンド".into(), tint: cover.colour(), art: Some(cover), playing: true, rest: false, at: 83.0, len: 214.0 }),
-        cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: true, pick: 0, today: (2026, 9, 26), views: vec![],
+        cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: true, pick: 0, today: (2026, 9, 26), views: vec![], tray: vec![], tray_wait: false,
     };
     let mut n = 0;
     // 3つ目に何か渡すと、後ろの窓が透ける版を、背景なしで書き出す
@@ -62,7 +62,7 @@ fn main() {
     // 2つ目に壁紙の絵（2560x1440）を渡すと、ガラスで描く
     let wall = std::env::args().nth(1).and_then(|p| image::open(p).ok()).map(|i| i.into_rgb8());
     let back = wall.as_ref().and_then(|w| glass::Back::new(1, w, (w.width() as usize, w.height() as usize), (2560, 1440), glass::Fit::Fill, [0; 3])).map(|b| (glass::Behind { back: std::rc::Rc::new(b), at: (0.0, 0.0), tone: [0.0; 3], fade: 0.0, low: live as u8 as f32, high: live as u8 as f32 }, 430.0));
-    let big = |m: &Model| matches!(m.card, Some(Card::Mixer | Card::Calendar | Card::Start));
+    let big = |m: &Model| matches!(m.card, Some(Card::Mixer | Card::Calendar | Card::Start | Card::Tray));
     let mut shot = |m: &Model, mouse: Option<(f32, f32)>, wait: f32, s: f32| {
         let mut u = Ui::new();
         u.sync(&m.apps);
@@ -115,4 +115,7 @@ fn main() {
     m.files = [("blender_練習", r"D:\CG", true), ("カット03_blend.blend", r"D:\CG\工場ロボット\シーン", false), ("Blender ショートカット一覧.pdf", r"C:\Users\me\Documents\資料", false)].map(|(n, p, dir)| File { it: item(n, Some(if dir { icon(255, 200, 80) } else { icon(200, 210, 220) })), place: p.into(), dir }).to_vec();
     m.pick = 3;
     shot(&m, None, 2.0, 1.0);
+    m.tray = [("Discord", "Discord", 0), ("Steam", "Steam", 1), ("Windows Security notification icon", "Windows セキュリティ - 操作は不要です。", 2)].map(|(n, t, i)| ui::Behind { it: item(n, Some([icon(110, 110, 240), icon(40, 70, 110), icon(80, 160, 240)][i].clone())), tip: t.into() }).to_vec();
+    m.card = Some(Card::Tray);
+    shot(&m, Some((1270.0, 380.0)), 2.0, 1.0);
 }

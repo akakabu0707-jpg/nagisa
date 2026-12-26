@@ -39,6 +39,8 @@ pub enum News {
     Files(u64, Vec<super::find::Hit>),
     /// Windowsの通知が届いた
     Notes(Vec<super::notes::Note>),
+    /// 裏で動いているアプリと、調べ終わったか
+    Tray(Vec<super::tray::Tray>, bool),
     /// お知らせのカード
     Say(String, String),
     Media(Option<Playing>),

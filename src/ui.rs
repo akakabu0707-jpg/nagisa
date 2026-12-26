@@ -88,8 +88,19 @@ pub enum Card {
     /// 残り秒数
     Confirm(u32),
     Notice(String, String),
+    /// 裏で動いているアプリ
+    Tray,
+}
+/// 裏で動いているアプリ1つ
+#[derive(Clone)]
+pub struct Behind {
+    pub it: Item,
+    pub tip: String,
 }
 pub struct Model {
+    pub tray: Vec<Behind>,
+    /// まだ調べている途中か
+    pub tray_wait: bool,
     pub apps: Vec<App>,
     pub media: Option<Media>,
     pub cpu: f32,
@@ -195,6 +206,10 @@ pub enum Hit {
     Month(i32),
     Notices,
     SoundSettings,
+    /// 裏のアプリを開く、そのアプリのメニューを出す
+    Tray(String),
+    TrayMenu(String),
+    TrayOpen,
 }
 
 /// 行き過ぎずに止まるばね
@@ -228,6 +243,9 @@ struct Slot {
     hop: Option<f32>,
     /// 新着の印の大きさと、消えていく間も見せる数
     badge: Spring,
+    /// 下のバーの、出ている度合いと、使っている度合い
+    open: Spring,
+    lit: Spring,
     mark: String,
     here: bool,
     /// 並べ替えたときに、前の場所からすべって動く
@@ -323,7 +341,7 @@ impl Ui {
         let mut old: Vec<Option<Slot>> = std::mem::take(&mut self.slots).into_iter().map(Some).collect();
         for a in apps {
             let was = old.iter_mut().find(|s| s.as_ref().is_some_and(|s| s.app.id == a.id)).and_then(Option::take);
-            let mut s = was.unwrap_or(Slot { app: a.clone(), grow: Spring::at(if first { 1.0 } else { 0.0 }), hop: None, badge: Spring::default(), mark: String::new(), here: true, slide: Spring::default(), was: 0.0, moved: false });
+            let mut s = was.unwrap_or(Slot { app: a.clone(), grow: Spring::at(if first { 1.0 } else { 0.0 }), hop: None, badge: Spring::default(), open: Spring::at((a.open > 0) as u8 as f32), lit: Spring::at(a.active as u8 as f32), mark: String::new(), here: true, slide: Spring::default(), was: 0.0, moved: false });
             if a.open > 0 && s.app.open == 0 {
                 s.hop = None;
             }
@@ -334,6 +352,8 @@ impl Ui {
                 }
                 s.mark = crate::news::mark(n);
             }
+            s.open.to = (a.open > 0) as u8 as f32;
+            s.lit.to = a.active as u8 as f32;
             s.badge.to = a.news.is_some() as u8 as f32;
             s.app = a.clone();
             s.here = true;
@@ -436,7 +456,10 @@ impl Ui {
             }
             if !self.lively {
                 s.badge.x = s.badge.to;
+                s.open.x = s.open.to;
+                s.lit.x = s.lit.to;
             }
+            busy |= s.open.step(dt, 16.0, 0.004) | s.lit.step(dt, 15.0, 0.004);
             busy |= s.badge.step(dt, 18.0, 0.01);
             s.was = at + s.slide.x;
             at += step * s.grow.x.clamp(0.0, 1.0);
@@ -487,10 +510,12 @@ impl Ui {
                     c.write(&ch, mid - w / 2.0, foot - size / 2.0 - up, size * 0.5, true, TEXT);
                 }
             }
-            if s.app.open > 0 {
-                let w = if s.app.active { 14.0 } else { 5.0 };
-                let ink = if s.app.active { MAIN } else { SOFT.a(0.8) };
-                c.fill(b(mid - w / 2.0, cy + 14.5, w, 3.0), 1.5, ink);
+            if s.open.x > 0.02 {
+                // 使うアプリが変わると、色と長さがなめらかに移る
+                let (o, l) = (s.open.x.clamp(0.0, 1.0), s.lit.x.clamp(0.0, 1.0));
+                let w = (5.0 + 9.0 * l) * o;
+                let ink = SOFT.a(0.8).mix(MAIN, l);
+                c.fill(b(mid - w / 2.0, cy + 16.0 - 1.5 * o, w, 3.0 * o), 1.5 * o, ink.a(ink.3 * o));
             }
             // 新着の印。アイコンの右上に重ねるだけで、となりは動かさない
             if s.badge.x > 0.02 {
@@ -622,6 +647,7 @@ impl Ui {
         let (vol_x, clock_x) = (r.x + vw / 2.0, z.x + z.w / 2.0);
         x += r.w + 8.0;
 
+        let mut tray_x = x;
         if m.replaced {
             let r = b(x, cy - ISLE / 2.0, ISLE, ISLE);
             isle(&mut c, r, if m.peeking { MAIN.mix(BASE, 0.35) } else { BASE });
@@ -629,9 +655,10 @@ impl Ui {
             let d = if m.peeking { -1.0 } else { 1.0 };
             let (mx, my) = r.mid();
             c.line(&[(mx - 5.0, my + 2.5 * d), (mx, my - 2.5 * d), (mx + 5.0, my + 2.5 * d)], 1.9, TEXT);
-            self.hits.push((r, Hit::Peek));
+            tray_x = mx;
+            self.hits.push((r, if m.peeking { Hit::Peek } else { Hit::TrayOpen }));
             if mouse.is_some_and(|p| r.has(p)) {
-                label = Some((mx, cy - 16.0, if m.peeking { "タスクバーをしまう" } else { "元のタスクバーを出す" }.into()));
+                label = Some((mx, cy - 16.0, if m.peeking { "タスクバーをしまう" } else { "裏で動いているアプリ" }.into()));
             }
         } else {
             let s = "置き換える";
@@ -733,6 +760,7 @@ impl Ui {
                 }
                 Card::Mixer => self.mixer(&mut c, m, mouse, (vol_x, low), wide),
                 Card::Calendar => self.calendar(&mut c, m, mouse, (clock_x, low), wide),
+                Card::Tray => self.tray(&mut c, m, mouse, (tray_x, low), wide),
                 Card::Start => self.start(&mut c, m, mouse, (dock.x + dock.w / 2.0, low), wide),
                 Card::Windows(id) => self.windows(&mut c, m, &id, mouse, (low, wide, t)),
                 Card::Confirm(left) => {
@@ -1166,6 +1194,59 @@ impl Ui {
         if m.items.is_empty() {
             c.write("アプリの一覧を読み込んでいます…", r.x + 26.0, end - 24.0, 13.0, false, SOFT);
         }
+    }
+    fn tray(&mut self, c: &mut Canvas, m: &Model, mouse: Option<(f32, f32)>, at: (f32, f32), wide: f32) {
+        let w = 380.0;
+        let n = m.tray.len().max(1) as f32;
+        let room = (n * ROW).min(self.tall - BAR - 20.0 - 130.0).min(ROW * 9.0);
+        let h = room + 124.0;
+        let r = b((at.0 - w / 2.0).clamp(10.0, wide - w - 10.0), at.1 - h, w, h);
+        plate(c, r, Ink(0x0d, 0x18, 0x1e, 0.98));
+        self.hits.push((r, Hit::Bar));
+        c.write("裏で動いているアプリ", r.x + 20.0, r.y + 25.0, 15.0, true, TEXT);
+        c.write("「メニュー」か右クリックで、終了などを選べます", r.x + 20.0, r.y + 47.0, 11.5, false, SOFT);
+        let top = r.y + 64.0;
+        let end = top + room;
+        self.room = room;
+        self.roll_most = (m.tray.len() as f32 * ROW - room).max(0.0);
+        if m.tray.is_empty() {
+            let s = if m.tray_wait { "調べています…" } else { "見つかりませんでした" };
+            let tw = c.text.width(s, 13.0 * c.s, false) / c.s;
+            c.write(s, r.mid().0 - tw / 2.0, top + room / 2.0, 13.0, false, SOFT);
+        }
+        let whole = c.alpha;
+        for (i, t) in m.tray.iter().enumerate() {
+            let y = top + i as f32 * ROW - self.roll.x;
+            let a = (((y + ROW).min(end) - y.max(top)) / ROW).clamp(0.0, 1.0).powi(2);
+            if a < 0.02 {
+                continue;
+            }
+            c.alpha = whole * a;
+            let z = b(r.x + 12.0, y, w - 24.0, ROW - 2.0);
+            if mouse.is_some_and(|p| z.has(p)) {
+                c.fill(z, 11.0, WHITE.a(0.07));
+            }
+            self.face(c, &t.it, b(z.x + 10.0, z.mid().1 - 12.0, 24.0, 24.0));
+            let more = b(z.x + z.w - 80.0, z.mid().1 - 14.0, 72.0, 28.0);
+            let room = z.w - 46.0 - 90.0;
+            let two = !t.tip.is_empty() && t.tip != t.it.name;
+            let s = c.text.fit(&t.it.name, 13.5 * c.s, true, room * c.s);
+            c.write(&s, z.x + 46.0, z.mid().1 - if two { 8.0 } else { 0.0 }, 13.5, true, TEXT);
+            if two {
+                let s = c.text.fit(&t.tip, 11.0 * c.s, false, room * c.s);
+                c.write(&s, z.x + 46.0, z.mid().1 + 10.0, 11.0, false, SOFT);
+            }
+            button(c, more, "メニュー", mouse, false);
+            if a > 0.4 {
+                self.hits.push((z, Hit::Tray(t.it.id.clone())));
+                self.hits.push((more, Hit::TrayMenu(t.it.id.clone())));
+            }
+        }
+        c.alpha = whole;
+        c.fill(b(r.x + 18.0, end + 6.0, w - 36.0, 1.0), 0.0, WHITE.a(0.1));
+        let z = b(r.x + 18.0, end + 16.0, w - 36.0, 32.0);
+        button(c, z, "元のタスクバーを出す", mouse, false);
+        self.hits.push((z, Hit::Peek));
     }
     fn face(&mut self, c: &mut Canvas, it: &Item, r: Box4) {
         match &it.icon {

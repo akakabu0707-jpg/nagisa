@@ -41,9 +41,25 @@ pub fn shared() -> Option<&'static Shared> {
     .map(|p| unsafe { &*(p as *const Shared) })
 }
 
-/// メイン画面のタスクバー
+/// tray.rs が少しの間だけ置く、同じ種類の窓の名前。本物のタスクバーには名前がない
+pub const EAR: PCWSTR = w!("NagisaEar");
+fn is_ear(h: HWND) -> bool {
+    let mut b = [0u16; 16];
+    // 固まっている窓に聞いても待たされない聞き方
+    let n = unsafe { InternalGetWindowText(h, &mut b) }.max(0) as usize;
+    b[..n.min(16)] == *unsafe { EAR.as_wide() }
+}
+/// メイン画面のタスクバー。なぎさ自身の窓とは取り違えない
 pub fn taskbar() -> Option<HWND> {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok().filter(|h| !h.is_invalid()) }
+    let mut last = None;
+    for _ in 0..16 {
+        let h = unsafe { FindWindowExW(None, last, w!("Shell_TrayWnd"), PCWSTR::null()) }.ok().filter(|h| !h.is_invalid())?;
+        if !is_ear(h) {
+            return Some(h);
+        }
+        last = Some(h);
+    }
+    None
 }
 /// 全部の画面のタスクバー。メイン画面のものが最初
 pub fn taskbars() -> Vec<HWND> {
