@@ -3,6 +3,7 @@ mod apps;
 mod conf;
 mod desk;
 mod feeds;
+mod find;
 mod live;
 mod peep;
 mod safe;
@@ -293,6 +294,11 @@ struct Bar {
     /// 探すときの形にした名前
     keys: Vec<String>,
     asked: std::collections::HashSet<String>,
+    /// ファイル探しを頼む先と、いま待っている番号
+    seek: Sender<(u64, String)>,
+    seeking: u64,
+    /// ファイルのアイコン。種類ごとに1つだけ覚える
+    kinds: HashMap<String, Rc<Art>>,
     voices: HashMap<String, Rc<Art>>,
     model: Model,
     infos: Vec<apps::Info>,
@@ -566,6 +572,9 @@ impl Bar {
             Card::Start => {
                 self.model.query.clear();
                 self.model.found.clear();
+                self.model.files.clear();
+                self.model.suisui = find::suisui().is_some();
+                self.asked.clear();
                 self.model.pick = 0;
                 self.model.pins = self.pins();
                 // 前から開きっぱなしの間に入れたアプリも出るように
@@ -660,6 +669,8 @@ impl Bar {
             }
         }
         let _ = self.turn.send(Turn::Open(false));
+        // 探している途中なら、そこでやめる
+        self.seeking = find::next();
         unsafe {
             let ours = GetForegroundWindow() == self.host;
             if back && ours && self.before != 0 {
@@ -709,25 +720,34 @@ impl Bar {
             (rank, i)
         }).collect();
         v.sort_by_key(|(r, i)| (*r, self.keys[*i].len(), *i));
-        self.model.found = if words.is_empty() { vec![] } else { v.into_iter().take(30).map(|(_, i)| i).collect() };
+        self.model.found = if words.is_empty() { vec![] } else { v.into_iter().take(if find::worth(&self.model.query) { 8 } else { 30 }).map(|(_, i)| i).collect() };
         self.model.pick = 0;
+        self.seeking = find::next();
+        if find::worth(&self.model.query) {
+            // 続きを打っている間、まだ合っているものは残しておく
+            let q = self.model.query.clone();
+            self.model.files.retain(|f| find::matches(&f.it.name, &q));
+            let _ = self.seek.send((self.seeking, q.trim().to_string()));
+        } else {
+            self.model.files.clear();
+        }
         self.panes.iter_mut().for_each(|p| p.ui.roll = Spring::default());
         self.all_dirty();
     }
     fn key(&mut self, k: u16) {
         let Some(n) = self.panes.iter().position(|p| big(&p.card)) else { return };
         let start = self.panes[n].card == Some(Card::Start);
-        let rows = self.model.found.len() + 2;
+        let rows = self.model.rows();
         let go = !self.model.query.trim().is_empty();
         match VIRTUAL_KEY(k) {
             VK_ESCAPE => self.close_card(true),
             VK_DOWN if start && go => self.model.pick = (self.model.pick + 1) % rows,
             VK_UP if start && go => self.model.pick = (self.model.pick + rows - 1) % rows,
             VK_RETURN if start && go => {
-                let h = match self.model.pick {
-                    p if p < rows - 2 => Hit::Item(self.model.items[self.model.found[p]].id.clone()),
-                    p if p == rows - 2 => Hit::Web,
-                    _ => Hit::Files,
+                let h = match self.model.row(self.model.pick) {
+                    // Ctrl+Enter は、開かずに場所を見せる
+                    Hit::File(p, false) if unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0 => Hit::Place(p),
+                    h => h,
                 };
                 return self.click(n, h);
             }
@@ -934,7 +954,7 @@ impl Bar {
         let f = front();
         let mut c = [0u16; 64];
         let n = unsafe { GetClassNameW(f, &mut c) } as usize;
-        let shell = matches!(String::from_utf16_lossy(&c[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | "NagisaBar" | "NagisaPane" | "NagisaBand");
+        let shell = matches!(String::from_utf16_lossy(&c[..n]).as_str(), "#32769" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | "NagisaBar" | "NagisaPane" | "NagisaBand");
         let mut gone = false;
         for p in &mut self.panes {
             let full = p.desk.as_ref().is_some_and(|d| d.full) || !f.is_invalid() && !shell && apps::covers(f, &p.m.mon);
@@ -942,6 +962,7 @@ impl Bar {
             let full = full && self.confirm.is_none();
             if full != p.full {
                 p.full = full;
+                conf::log(&format!("{}（前の窓: {}、画面から: {}）", if full { "全画面なので引っこみます" } else { "全画面が終わったので出てきます" }, String::from_utf16_lossy(&c[..n]), p.desk.as_ref().is_some_and(|d| d.full)));
                 unsafe {
                     let _ = ShowWindow(p.hwnd, if full { SW_HIDE } else { SW_SHOWNOACTIVATE });
                     if full {
@@ -1333,6 +1354,28 @@ impl Bar {
                         self.notice(&a, &b);
                     }
                 }
+                News::Files(g, v) if g == self.seeking => {
+                    // 下のほうの行を選んでいたら、選んだままにする
+                    let low = self.model.pick >= self.model.found.len() + self.model.files.len();
+                    let was = self.model.files.len();
+                    self.model.files = v.into_iter().map(|h| ui::File { it: ui::Item { icon: self.kinds.get(&kind(&h.path, h.dir)).cloned(), id: h.path, name: h.name }, place: h.place, dir: h.dir }).collect();
+                    if low {
+                        self.model.pick = self.model.pick + self.model.files.len() - was;
+                    }
+                    self.model.pick = self.model.pick.min(self.model.rows() - 1);
+                    self.all_dirty();
+                }
+                News::Files(..) => {}
+                News::Icon(id, i) if self.model.files.iter().any(|f| f.it.id == id) => {
+                    if let (Some(a), Some(k)) = (i.and_then(|r| r.art()).map(Rc::new), self.model.files.iter().find(|f| f.it.id == id).map(|f| kind(&id, f.dir))) {
+                        if self.kinds.len() > 60 {
+                            self.kinds.clear();
+                        }
+                        self.model.files.iter_mut().filter(|f| kind(&f.it.id, f.dir) == k).for_each(|f| f.it.icon = Some(a.clone()));
+                        self.kinds.insert(k, a);
+                        self.all_dirty();
+                    }
+                }
                 News::Icon(id, i) => {
                     if let (Some(a), Some(x)) = (i.and_then(|r| r.art()), self.model.items.iter_mut().find(|x| x.id == id)) {
                         x.icon = Some(Rc::new(a));
@@ -1397,15 +1440,29 @@ impl Bar {
                     None => apps::open(&id),
                 }
             }
+            Hit::File(p, dir) => {
+                self.close_card(false);
+                if dir {
+                    find::enter(&p);
+                } else {
+                    apps::open(&p);
+                }
+            }
+            Hit::Place(p) => {
+                self.close_card(false);
+                find::show(&p);
+            }
             Hit::Web => {
                 let q = encode(self.model.query.trim());
                 self.close_card(false);
                 apps::open(&format!("https://www.google.com/search?q={q}"));
             }
             Hit::Files => {
-                let q = encode(self.model.query.trim());
+                let q = self.model.query.trim().to_string();
                 self.close_card(false);
-                apps::open(&format!("search-ms:query={q}"));
+                if !find::all(&q) {
+                    apps::open(&format!("search-ms:query={}", encode(&q)));
+                }
             }
             Hit::Power => {
                 self.close_card(false);
@@ -2103,6 +2160,8 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         let (want, r) = channel();
         feeds::items_thread(r, tell(tx.clone()));
         feeds::load_thread(tell(tx.clone()));
+        let (seek, r) = channel();
+        find::thread(r, tell(tx.clone()));
         let (desk, r) = channel();
         desk::thread(!conf.noicons, !conf.noglass, r, tell(tx));
 
@@ -2126,7 +2185,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             panes: vec![],
             lively: on.as_bool(),
             text: Type::new(fonts),
-            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], pick: 0, today: (2026, 1, 1), views: vec![] },
+            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: false, pick: 0, today: (2026, 1, 1), views: vec![] },
             infos: vec![],
             desks: vec![],
             icons: HashMap::new(),
@@ -2153,6 +2212,9 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             soon: None,
             keys: vec![],
             asked: Default::default(),
+            seek,
+            seeking: 0,
+            kinds: HashMap::new(),
             voices: HashMap::new(),
             news,
             live: None,
@@ -2190,4 +2252,12 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
         b.draw(1.0 / 60.0);
         Some(b)
     }
+}
+/// アイコンを使い回す単位。exeなど、1つずつ違うものは場所そのもの
+fn kind(path: &str, dir: bool) -> String {
+    if dir {
+        return "/".into();
+    }
+    let e = std::path::Path::new(path).extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    if ["exe", "lnk", "ico", "url", "scr", "cur"].contains(&e.as_str()) { path.to_string() } else { format!(".{e}") }
 }

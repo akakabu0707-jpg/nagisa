@@ -6,9 +6,19 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
+      - name: ファイル検索の索引を動かす
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Get-Service WSearch -ErrorAction SilentlyContinue | Format-List Name,Status,StartType
+          if (-not (Get-Service WSearch -ErrorAction SilentlyContinue)) { Install-WindowsFeature Search-Service | Out-String }
+          Set-Service WSearch -StartupType Manual
+          Start-Service WSearch
+          (Get-Service WSearch).Status
+          "INDEX=1" >> $env:GITHUB_ENV
       - run: cargo test --release --locked -- --test-threads=1 --nocapture
       - run: cargo build --release --locked
       - name: アイコンと名前が付いているか

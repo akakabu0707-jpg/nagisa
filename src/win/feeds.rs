@@ -35,6 +35,8 @@ pub enum News {
     /// 入っているアプリの一覧（id、名前）
     Items(Vec<(String, String)>),
     Icon(String, Option<Raw>),
+    /// 見つかったファイル。どの検索の分か
+    Files(u64, Vec<super::find::Hit>),
     /// お知らせのカード
     Say(String, String),
     Media(Option<Playing>),

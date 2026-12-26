@@ -98,6 +98,10 @@ pub struct Model {
     pub query: String,
     /// 探して見つかったもの。items の番号
     pub found: Vec<usize>,
+    /// 見つかったファイルとフォルダー
+    pub files: Vec<File>,
+    /// すいすいが入っているか
+    pub suisui: bool,
     /// 矢印キーで選んでいる行
     pub pick: usize,
     pub today: (i32, i32, i32),
@@ -111,6 +115,32 @@ pub struct Model {
     pub card: Option<Card>,
     /// プレビューに出す窓
     pub views: Vec<View>,
+}
+/// 見つかったファイル
+#[derive(Clone)]
+pub struct File {
+    /// id は場所そのもの
+    pub it: Item,
+    pub place: String,
+    pub dir: bool,
+}
+impl Model {
+    /// 検索の行の数。アプリ、ファイル、最後にウェブと「すべて探す」
+    pub fn rows(&self) -> usize {
+        self.found.len() + self.files.len() + 2
+    }
+    pub fn row(&self, i: usize) -> Hit {
+        let n = self.found.len();
+        if let Some(it) = self.found.get(i).and_then(|k| self.items.get(*k)) {
+            Hit::Item(it.id.clone())
+        } else if let Some(f) = i.checked_sub(n).and_then(|i| self.files.get(i)) {
+            Hit::File(f.it.id.clone(), f.dir)
+        } else if i + 1 == self.rows() {
+            Hit::Files
+        } else {
+            Hit::Web
+        }
+    }
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct View {
@@ -144,6 +174,9 @@ pub enum Hit {
     Search,
     /// 起動するアプリ
     Item(String),
+    /// 見つかったファイル（フォルダーか）と、そのある場所
+    File(String, bool),
+    Place(String),
     Web,
     Files,
     Power,
@@ -457,7 +490,7 @@ impl Ui {
         isle(&mut c, r, BASE.mix(WHITE, if on { 0.08 } else { 0.0 }));
         glass(&mut c, (r.x + 20.0, cy), SOFT.mix(TEXT, on as u8 as f32));
         if sw > 60.0 {
-            c.write("アプリを検索", r.x + 38.0, cy, 12.5, false, SOFT);
+            c.write("検索", r.x + 38.0, cy, 12.5, false, SOFT);
         }
         self.hits.push((r, Hit::Search));
         let edge = r.x;
@@ -1013,33 +1046,47 @@ impl Ui {
         let mut y = top - self.roll.x;
         if !m.query.trim().is_empty() {
             let n = m.found.len();
-            self.roll_most = ((n + 2) as f32 * ROW - room).max(0.0);
-            for i in 0..n + 2 {
+            self.roll_most = (m.rows() as f32 * ROW - room).max(0.0);
+            for i in 0..m.rows() {
                 let a = seen(y, ROW);
                 if a > 0.02 {
                     c.alpha = whole * a;
                     let z = b(r.x + 18.0, y, w - 36.0, ROW - 2.0);
+                    let over = mouse.is_some_and(|p| z.has(p));
                     if i == m.pick {
                         c.fill(z, 11.0, MAIN.a(0.22));
-                    } else if mouse.is_some_and(|p| z.has(p)) {
+                    } else if over {
                         c.fill(z, 11.0, WHITE.a(0.07));
                     }
                     let ic = b(z.x + 10.0, z.mid().1 - 14.0, 28.0, 28.0);
-                    let hit = if i < n {
-                        let it = &m.items[m.found[i]];
+                    let hit = m.row(i);
+                    let mut place = None;
+                    if let Some(it) = m.found.get(i).and_then(|k| m.items.get(*k)) {
                         self.face(c, it, ic);
                         let t = c.text.fit(&it.name, 14.0 * c.s, true, (z.w - 70.0) * c.s);
                         c.write(&t, z.x + 52.0, z.mid().1, 14.0, i == m.pick, TEXT);
-                        Hit::Item(it.id.clone())
+                    } else if let Some(f) = i.checked_sub(n).and_then(|i| m.files.get(i)) {
+                        self.face(c, &f.it, ic);
+                        let to = b(z.x + z.w - 88.0, z.mid().1 - 14.0, 80.0, 28.0);
+                        let show = !f.dir && (over || i == m.pick);
+                        let wide = z.w - 64.0 - if show { 92.0 } else { 0.0 };
+                        let t = c.text.fit(&f.it.name, 14.0 * c.s, true, wide * c.s);
+                        c.write(&t, z.x + 52.0, z.mid().1 - 8.0, 14.0, i == m.pick, TEXT);
+                        let t = c.text.fit(&f.place, 11.0 * c.s, false, wide * c.s);
+                        c.write(&t, z.x + 52.0, z.mid().1 + 10.0, 11.0, false, SOFT);
+                        if show {
+                            button(c, to, "場所を見る", mouse, false);
+                            place = Some((to, Hit::Place(f.it.id.clone())));
+                        }
                     } else {
                         glass(c, ic.mid(), MAIN);
                         let q = c.text.fit(m.query.trim(), 14.0 * c.s, false, 300.0 * c.s);
-                        let (t, hit) = if i == n { (format!("「{q}」をウェブで検索"), Hit::Web) } else { (format!("「{q}」をPCのファイルから探す"), Hit::Files) };
+                        let t = if hit == Hit::Web { format!("「{q}」をウェブで検索") } else if m.suisui { format!("「{q}」をすいすいですべて探す") } else { format!("「{q}」をPCのファイルから探す") };
                         c.write(&t, z.x + 52.0, z.mid().1, 14.0, false, TEXT);
-                        hit
-                    };
+                    }
                     if a > 0.4 {
                         self.hits.push((z, hit));
+                        self.hits.extend(place);
                     }
                 }
                 y += ROW;
