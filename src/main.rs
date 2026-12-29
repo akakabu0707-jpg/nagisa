@@ -4,6 +4,8 @@ mod cal;
 mod glass;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod keep;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod guess;
 mod news;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod mix;
@@ -54,7 +56,7 @@ fn main() {
     let mut m = Model {
         apps: vec![app("エクスプローラー", Some(icon(255, 200, 80)), 1, false), app("Google Chrome", Some(icon(80, 160, 240)), 2, true), app("Blender", Some(icon(240, 130, 40)), 1, false), app("Discord", Some(icon(110, 110, 240)), 1, false), app("すいすい", None, 0, false), app("Visual Studio Code", Some(icon(40, 140, 210)), 0, false)],
         media: Some(Media { title: "夜明けのドライブ".into(), artist: "架空のバンド".into(), tint: cover.colour(), art: Some(cover), playing: true, rest: false, at: 83.0, len: 214.0 }),
-        cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: true, pick: 0, today: (2026, 9, 26), views: vec![], tray: vec![], tray_wait: false,
+        cpu: 0.41, mem: 0.93, volume: Some((0.45, false)), date: "12/25（金）".into(), time: "22:58".into(), replaced: true, peeking: false, card: None, gpu: Some(0.68), sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], guess: false, files: vec![], suisui: true, pick: 0, today: (2026, 9, 26), views: vec![], tray: vec![], tray_wait: false,
     };
     let mut n = 0;
     // 3つ目に何か渡すと、後ろの窓が透ける版を、背景なしで書き出す
@@ -114,6 +116,9 @@ fn main() {
     m.found = vec![4, 10];
     m.files = [("blender_練習", r"D:\CG", true), ("カット03_blend.blend", r"D:\CG\工場ロボット\シーン", false), ("Blender ショートカット一覧.pdf", r"C:\Users\me\Documents\資料", false)].map(|(n, p, dir)| File { it: item(n, Some(if dir { icon(255, 200, 80) } else { icon(200, 210, 220) })), place: p.into(), dir }).to_vec();
     m.pick = 3;
+    shot(&m, None, 2.0, 1.0);
+    m.query = "cluade".into();
+    (m.found, m.guess, m.files, m.pick) = (vec![4], true, vec![], 0);
     shot(&m, None, 2.0, 1.0);
     m.tray = (0..13).map(|k| ui::Behind { it: item(["Discord", "Steam", "Windows Security notification icon"][k % 3], if k == 7 { None } else { Some(icon((k * 67 % 200) as u8 + 40, (k * 31 % 200) as u8 + 40, 190)) }) }).collect();
     m.card = Some(Card::Tray);

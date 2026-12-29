@@ -12,6 +12,7 @@ mod sound;
 mod tray;
 mod winkey;
 
+use crate::guess;
 use crate::paint::{Art, Ink, Type};
 use crate::ui::{self, Card, Hit, Model, Spring, Ui};
 use conf::{Conf, Pin};
@@ -294,10 +295,10 @@ struct Bar {
     /// Windowsキーを離し終わるのを待って開く
     soon: Option<Instant>,
     /// 探すときの形にした名前
-    keys: Vec<String>,
+    keys: Vec<guess::Key>,
     asked: std::collections::HashSet<String>,
     /// ファイル探しを頼む先と、いま待っている番号
-    seek: Sender<(u64, String)>,
+    seek: Sender<find::Ask>,
     seeking: u64,
     /// 裏のアプリを調べてもらう先と、分かったもの
     hear: Sender<()>,
@@ -722,22 +723,19 @@ impl Bar {
         let n = unsafe { GetWindowTextW(self.edit, &mut b) } as usize;
         self.model.query = String::from_utf16_lossy(&b[..n]);
         let q = apps::norm(&self.model.query);
-        let words: Vec<&str> = q.split_whitespace().collect();
-        let mut v: Vec<(usize, usize)> = self.keys.iter().enumerate().filter(|(_, k)| words.iter().all(|w| k.contains(w))).map(|(i, k)| {
-            let w = words.first().copied().unwrap_or("");
-            // 名前の頭、単語の頭、途中の順
-            let rank = if k.starts_with(w) { 0 } else if k.split([' ', '-', '_']).any(|p| p.starts_with(w)) { 1 } else { 2 };
-            (rank, i)
-        }).collect();
-        v.sort_by_key(|(r, i)| (*r, self.keys[*i].len(), *i));
-        self.model.found = if words.is_empty() { vec![] } else { v.into_iter().take(if find::worth(&self.model.query) { 8 } else { 30 }).map(|(_, i)| i).collect() };
+        let (mut v, slip) = guess::apps(&self.keys, &q);
+        // 打ち間違いとみて当てたときは、近いものだけを少し
+        v.truncate(if slip { 4 } else if find::worth(&self.model.query) { 8 } else { 30 });
+        (self.model.found, self.model.guess) = (v, slip);
         self.model.pick = 0;
         self.seeking = find::next();
         if find::worth(&self.model.query) {
             // 続きを打っている間、まだ合っているものは残しておく
             let q = self.model.query.clone();
             self.model.files.retain(|f| find::matches(&f.it.name, &q));
-            let _ = self.seek.send((self.seeking, q.trim().to_string()));
+            // アプリがそのまま見つかっているときは、打ち間違いとみてファイルを探すことはしない
+            let slip = self.model.found.is_empty() || self.model.guess;
+            let _ = self.seek.send((self.seeking, q.trim().to_string(), slip));
         } else {
             self.model.files.clear();
         }
@@ -1380,7 +1378,7 @@ impl Bar {
                 }
                 News::Items(v) => {
                     let old: HashMap<String, Rc<Art>> = self.model.items.drain(..).filter_map(|i| Some((i.id, i.icon?))).collect();
-                    self.keys = v.iter().map(|(_, n)| apps::norm(n)).collect();
+                    self.keys = v.iter().map(|(_, n)| guess::key(apps::norm(n))).collect();
                     self.model.items = v.into_iter().map(|(id, name)| ui::Item { icon: old.get(&id).cloned(), id, name }).collect();
                     if self.model.query.trim().is_empty() {
                         self.model.found.clear();
@@ -2253,7 +2251,7 @@ fn start(auto: bool, updated: bool, crashed: bool) -> Option<Bar> {
             panes: vec![],
             lively: on.as_bool(),
             text: Type::new(fonts),
-            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], files: vec![], suisui: false, pick: 0, today: (2026, 1, 1), tray: vec![], tray_wait: false, views: vec![] },
+            model: Model { apps: vec![], media: None, cpu: 0.0, mem: 0.0, volume: None, date: String::new(), time: String::new(), replaced: false, peeking: false, card: None, gpu: None, sounds: vec![], items: vec![], pins: vec![], query: String::new(), found: vec![], guess: false, files: vec![], suisui: false, pick: 0, today: (2026, 1, 1), tray: vec![], tray_wait: false, views: vec![] },
             infos: vec![],
             desks: vec![],
             icons: HashMap::new(),
