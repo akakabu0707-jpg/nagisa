@@ -2,6 +2,7 @@
 //! どれも別のスレッドで動き、止まってもバーには影響しない。ファイルには何も書かない。
 use super::apps::norm;
 use super::feeds::News;
+use crate::guess;
 use std::collections::{HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ pub struct Hit {
     pub place: String,
     pub dir: bool,
 }
+/// 番号、言葉、打ち間違いとみてもよいか
+pub type Ask = (u64, String, bool);
 /// 一度に見せる数
 pub const MOST: usize = 8;
 /// 見て回るのにかける時間
@@ -43,10 +46,10 @@ pub fn worth(q: &str) -> bool {
 }
 pub fn matches(name: &str, q: &str) -> bool {
     let (n, q) = (norm(name), norm(q));
-    q.split_whitespace().all(|w| n.contains(w))
+    q.split_whitespace().all(|w| n.contains(w)) || guess::file(&n, &q)
 }
 
-pub fn thread(ask: Receiver<(u64, String)>, tell: impl Fn(News) + Send + 'static) {
+pub fn thread(ask: Receiver<Ask>, tell: impl Fn(News) + Send + 'static) {
     let (to, r) = channel::<(u64, String, Sender<Vec<Hit>>)>();
     std::thread::spawn(move || {
         unsafe {
@@ -73,7 +76,7 @@ pub fn thread(ask: Receiver<(u64, String)>, tell: impl Fn(News) + Send + 'static
                     Err(_) => return,
                 }
             }
-            let (g, q) = m;
+            let (g, q, slip) = m;
             if !is(g) {
                 continue;
             }
@@ -89,7 +92,7 @@ pub fn thread(ask: Receiver<(u64, String)>, tell: impl Fn(News) + Send + 'static
             }
             if v.len() < MOST {
                 let n = v.len();
-                walk(roots(), &q, &mut v, WALK, &|| is(g));
+                walk(roots(), &q, slip, &mut v, WALK, &|| is(g));
                 if v.len() > n && is(g) {
                     tell(News::Files(g, v));
                 }
@@ -172,6 +175,22 @@ fn paths(q: &str) -> windows::core::Result<Vec<String>> {
     }
 }
 fn index(q: &str) -> Vec<Hit> {
+    let mut v = ask(q);
+    // 日本語入力の切り替え忘れで打った言葉も、同じように聞く
+    for o in guess::others(&norm(q)) {
+        if v.len() >= MOST {
+            break;
+        }
+        for h in ask(&o) {
+            if !v.iter().any(|x| x.path == h.path) {
+                v.push(h);
+            }
+        }
+    }
+    v.truncate(MOST);
+    v
+}
+fn ask(q: &str) -> Vec<Hit> {
     let mut v: Vec<Hit> = paths(q).unwrap_or_default().into_iter().filter(|p| !dull(p)).take(60).filter_map(|p| {
         // もう消えたものは出さない
         let m = std::fs::metadata(&p).ok()?;
@@ -203,11 +222,11 @@ fn roots() -> Vec<PathBuf> {
     }
     v
 }
-fn walk(roots: Vec<PathBuf>, q: &str, v: &mut Vec<Hit>, most: Duration, go: &dyn Fn() -> bool) {
+fn walk(roots: Vec<PathBuf>, q: &str, slip: bool, v: &mut Vec<Hit>, most: Duration, go: &dyn Fn() -> bool) {
     let from = Instant::now();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut have: HashSet<String> = v.iter().map(|h| h.path.to_lowercase()).collect();
-    let mut more = vec![];
+    let (mut more, mut other, mut like) = (vec![], vec![], vec![]);
     let mut line: VecDeque<PathBuf> = roots.into();
     let q = norm(q);
     let words: Vec<&str> = q.split_whitespace().collect();
@@ -236,10 +255,21 @@ fn walk(roots: Vec<PathBuf>, q: &str, v: &mut Vec<Hit>, most: Duration, go: &dyn
                 line.push_back(p.clone());
             }
             let n = norm(&e.file_name().to_string_lossy());
-            if words.iter().all(|w| n.contains(w)) && have.insert(text.to_lowercase()) {
-                more.extend(hit(&p, dir));
-                if more.len() >= 60 {
-                    break 'all;
+            if words.iter().all(|w| n.contains(w)) {
+                if have.insert(text.to_lowercase()) {
+                    more.extend(hit(&p, dir));
+                    if more.len() >= 60 {
+                        break 'all;
+                    }
+                }
+            } else if other.len() < MOST && guess::file(&n, &q) {
+                if have.insert(text.to_lowercase()) {
+                    other.extend(hit(&p, dir));
+                }
+            } else if slip && like.len() < 60 && have.is_empty() {
+                // ぴったりのものが1つも無いときだけ、近い名前を出す
+                if let Some(k) = guess::near(&guess::Key { sound: guess::sound(&n), plain: n }, &q) {
+                    like.extend(hit(&p, dir).map(|h| (k, h)));
                 }
             }
         }
@@ -247,6 +277,11 @@ fn walk(roots: Vec<PathBuf>, q: &str, v: &mut Vec<Hit>, most: Duration, go: &dyn
     // 先に見せたものの順は変えず、後ろに足す
     sort(&mut more, &q);
     v.extend(more);
+    v.extend(other);
+    if v.is_empty() {
+        like.sort_by_key(|(k, _)| *k);
+        v.extend(like.into_iter().map(|(_, h)| h));
+    }
     v.truncate(MOST);
 }
 
@@ -301,11 +336,22 @@ mod tests {
         }
         let find = |go: bool| {
             let mut v = vec![];
-            walk(vec![d.clone()], "ねこ", &mut v, Duration::from_secs(5), &|| go);
+            walk(vec![d.clone()], "ねこ", true, &mut v, Duration::from_secs(5), &|| go);
             v.iter().map(|h| h.name.clone()).collect::<Vec<_>>()
         };
         let got = find(true);
         assert!(find(false).is_empty());
+        let names = |q: &str, slip: bool| {
+            let mut v = vec![];
+            walk(vec![d.clone()], q, slip, &mut v, Duration::from_secs(5), &|| true);
+            v.iter().map(|h| h.name.clone()).collect::<Vec<_>>()
+        };
+        std::fs::write(d.join("claude_memo.txt"), "x").unwrap();
+        println!("neko: {:?} / cぁうで: {:?} / cluade: {:?}", names("neko", true), names("cぁうで", true), names("cluade", true));
+        assert_eq!(names("neko", false).len(), 3);
+        assert_eq!(names("cぁうで", false), ["claude_memo.txt"]);
+        assert_eq!(names("cluade", true), ["claude_memo.txt"]);
+        assert!(names("cluade", false).is_empty());
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(got.len(), 3, "{got:?}");
         assert_eq!(got[2], "黒ねこ.txt");
@@ -333,6 +379,10 @@ mod tests {
             while paths("てすと").unwrap().is_empty() && t.elapsed() < Duration::from_secs(60) {
                 std::thread::sleep(Duration::from_secs(1));
             }
+            let t = Instant::now();
+            println!("カタカナで: {:?} {:?}", index("テスト").len(), t.elapsed());
+            println!("ローマ字で: {:?}", index("tesuto"));
+            assert!(!index("tesuto").is_empty());
             println!("記号なしで: {:?}", paths("てすと"));
             println!("索引に入るまで: {:?}", t.elapsed());
             let t = Instant::now();
