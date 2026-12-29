@@ -112,6 +112,8 @@ pub struct Model {
     /// 探して見つかったもの。items の番号
     pub found: Vec<usize>,
     /// 見つかったファイルとフォルダー
+    /// 打ち間違いとみて当てたアプリか
+    pub guess: bool,
     pub files: Vec<File>,
     /// すいすいが入っているか
     pub suisui: bool,
@@ -1121,8 +1123,12 @@ impl Ui {
                     let mut place = None;
                     if let Some(it) = m.found.get(i).and_then(|k| m.items.get(*k)) {
                         self.face(c, it, ic);
-                        let t = c.text.fit(&it.name, 14.0 * c.s, true, (z.w - 70.0) * c.s);
+                        let wide = if m.guess { 160.0 } else { 70.0 };
+                        let t = c.text.fit(&it.name, 14.0 * c.s, true, (z.w - wide) * c.s);
                         c.write(&t, z.x + 52.0, z.mid().1, 14.0, i == m.pick, TEXT);
+                        if m.guess {
+                            c.write("もしかして", z.x + z.w - 82.0, z.mid().1, 11.5, false, SOFT);
+                        }
                     } else if let Some(f) = i.checked_sub(n).and_then(|i| m.files.get(i)) {
                         self.face(c, &f.it, ic);
                         let to = b(z.x + z.w - 88.0, z.mid().1 - 14.0, 80.0, 28.0);
